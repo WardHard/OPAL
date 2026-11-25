@@ -25,6 +25,7 @@
 #include "opal_pet_expression.h"
 #include "opal_pet_idle.h"
 #include "opal_idle_cue.h"
+#include "opal_idle_long_head.h"
 #include "opal_board_power.h"
 #include "opal_ui.h"
 #include "esp_heap_caps.h"
@@ -152,6 +153,9 @@ static const char *const action_names[OPAL_INTERACTION_COUNT] = {
     [OPAL_INTERACTION_CLAP] = "clap",
     [OPAL_INTERACTION_UP] = "look-up",
     [OPAL_INTERACTION_DOWN] = "look-down",
+    [OPAL_INTERACTION_THUMB] = "thumb",
+    [OPAL_INTERACTION_REACH] = "reach",
+    [OPAL_INTERACTION_YAWN] = "yawn",
 };
 enum {
     ARM_FRAMES = sizeof(arm_hold_ms) / sizeof(arm_hold_ms[0]), ARM_PEAK = 3,
@@ -182,6 +186,12 @@ static struct {
     uint32_t blinks;
     uint8_t action, visible, frame_change;
 } s_idle_demo;
+static struct {
+    int64_t last_yawn_us, sampled_tick;
+    opal_idle_long_t head;
+    int8_t previous_gaze;
+    uint8_t previous_smile, phase, action, visible, frame_change;
+} s_late_idle;
 static const unsigned power_channels[OPAL_UI_POWER_RAILS] = {
     OPAL_BOARD_POWER_DCDC3, OPAL_BOARD_POWER_DCDC4,
 };
@@ -628,18 +638,25 @@ static esp_err_t draw(bool transition)
     return err;
 }
 
-static const char *arm_name(unsigned first_pose)
+static unsigned arm_interaction(unsigned first_pose)
 {
     if (first_pose >= OPAL_PET_HD_INTERACTION_FIRST) {
         const unsigned action = OPAL_INTERACTION_CROWN_SMILE +
                                 (first_pose - OPAL_PET_HD_INTERACTION_FIRST) / OPAL_PET_HD_INTERACTION_CELS;
-        return action <= OPAL_INTERACTION_DOWN ? action_names[action] : "interaction";
+        return action <= OPAL_INTERACTION_DOWN ? action : OPAL_INTERACTION_NONE;
     }
     switch (first_pose) {
-    case OPAL_PET_HD_YAWN_LIFT: return "yawn";
-    case OPAL_PET_HD_THUMB_LIFT: return "thumb";
-    default: return "reach";
+    case OPAL_PET_HD_YAWN_LIFT: return OPAL_INTERACTION_YAWN;
+    case OPAL_PET_HD_THUMB_LIFT: return OPAL_INTERACTION_THUMB;
+    case OPAL_PET_HD_REACH_LIFT: return OPAL_INTERACTION_REACH;
+    default: return OPAL_INTERACTION_NONE;
     }
+}
+
+static const char *arm_name(unsigned first_pose)
+{
+    const unsigned action = arm_interaction(first_pose);
+    return action ? action_names[action] : "interaction";
 }
 
 static bool arm_begin(unsigned first_pose, uint16_t peak_ms, int64_t now)
@@ -647,9 +664,8 @@ static bool arm_begin(unsigned first_pose, uint16_t peak_ms, int64_t now)
     const action_clip_t *clip = NULL;
     const unsigned poses = opal_pet_hd_cache_pose_count();
     if (first_pose >= OPAL_PET_HD_INTERACTION_FIRST) {
-        const unsigned action = OPAL_INTERACTION_CROWN_SMILE +
-                                (first_pose - OPAL_PET_HD_INTERACTION_FIRST) / OPAL_PET_HD_INTERACTION_CELS;
-        if (action > OPAL_INTERACTION_DOWN || !opal_pet_hd_cache_interactions_ready()) return false;
+        const unsigned action = arm_interaction(first_pose);
+        if (!action || !opal_pet_hd_cache_interactions_ready()) return false;
         clip = &action_clips[action];
         if (clip->first != first_pose || !action_clip_available(clip, poses)) return false;
     }
@@ -1503,6 +1519,22 @@ static void idle_demo_interrupt(void)
     ESP_LOGW(TAG, "pet idle demo: interrupted");
 }
 
+static void idle_late_interrupt(void)
+{
+    if (s_late_idle.action) s_late_idle.action = s_idle_cue.action = 0;
+}
+
+static void idle_late_presented(void)
+{
+    if (s_idle_cue.action) {
+        if (s_late_idle.frame_change) s_late_idle.visible = s_late_idle.frame_change;
+        return;
+    }
+    ESP_LOGI(TAG, "pet idle model: late %s visible=%u base=1", idle_cue_name(s_late_idle.action),
+             (unsigned)s_late_idle.visible);
+    s_late_idle.action = 0;
+}
+
 /* The existing USB Serial/JTAG channel is already configured as secondary
  * VFS output. Read its RX FIFO directly without replacing the TX driver. */
 static bool diag_poll(int64_t now, bool interrupt_demo, bool touch_only)
@@ -1516,6 +1548,7 @@ static bool diag_poll(int64_t now, bool interrupt_demo, bool touch_only)
         changed |= diag_touch_cancel(now);
         diag_motion_cancel();
         idle_demo_interrupt();
+        idle_late_interrupt();
     }
     uint8_t input[32];
     const unsigned received = usb_serial_jtag_ll_read_rxfifo(input, sizeof(input));
@@ -1548,10 +1581,11 @@ static bool diag_poll(int64_t now, bool interrupt_demo, bool touch_only)
                 changed |= diag_motion_start(now, interrupt_demo);
             } else if (!strcmp(s_diag_line, "opal idle-demo")) {
                 if (!interrupt_demo && s_ui.page == OPAL_UI_IDLE && !s_screen_off && !s_shutdown_deadline &&
-                    !s_idle_demo.action && !s_idle_cue.action && !s_arm.first_pose &&
-                    !s_touch_demo.next_us && !s_motion_demo.ready_us && opal_pet_hd_cache_interactions_ready())
+                    !s_idle_demo.action && (!s_idle_cue.action || s_late_idle.action) && !s_arm.first_pose &&
+                    !s_touch_demo.next_us && !s_motion_demo.ready_us && opal_pet_hd_cache_interactions_ready()) {
+                    idle_late_interrupt();
                     idle_demo_clip(OPAL_PET_IDLE_PEEK, now);
-                else ESP_LOGW(TAG, "pet idle demo: unavailable");
+                } else ESP_LOGW(TAG, "pet idle demo: unavailable");
             } else if (!strcmp(s_diag_line, "opal status")) diag_status();
             else if (!strcmp(s_diag_line, "opal hw-test")) diag_hardware();
             else if (!strcmp(s_diag_line, "opal mini-test")) launcher_diagnostic();
@@ -2000,15 +2034,68 @@ static void arm_idle_propose(int64_t now, bool cue_ready)
     s_arm_idle.next = now + (int64_t)choice.interval_ms * 1000;
     if (choice.action == OPAL_PET_IDLE_DROWSY) {
         const uint16_t peak = 460U + choice.dwell_ms / 5U;
-        if (arm_begin(OPAL_PET_HD_YAWN_LIFT, peak, now))
+        if (arm_begin(OPAL_PET_HD_YAWN_LIFT, peak, now)) {
+            s_late_idle.last_yawn_us = now;
             ESP_LOGI(TAG, "pet idle model: yawn after %lu ms quiet", (unsigned long)inactive_ms);
+        }
     } else if (cue_ready && (choice.action == OPAL_PET_IDLE_PEEK || choice.action == OPAL_PET_IDLE_SMILE) &&
                (!s_arm_idle.last_cue || (s_arm_idle.last_cue < s_live_clock.last_contact &&
                 now - s_arm_idle.last_cue >= OPAL_IDLE_CUE_REFRACTORY_US))) {
+        idle_late_interrupt();
         opal_idle_cue_start(&s_idle_cue, now, choice.action, choice.dwell_ms, s_live_clock.style);
         s_arm_idle.last_cue = now;
         ESP_LOGI(TAG, "pet idle model: %s after %lu ms quiet", idle_cue_name(choice.action), (unsigned long)inactive_ms);
     }
+}
+
+static void idle_late_step(int64_t now, bool ready)
+{
+    if (!s_live_clock.last_tick || s_late_idle.sampled_tick == s_live_clock.last_tick) return;
+    s_late_idle.sampled_tick = s_live_clock.last_tick;
+    if (s_late_idle.phase++ & 3U) return;
+
+    int8_t features[OPAL_IDLE_LONG_FEATURES];
+    memcpy(features, s_live.hidden, sizeof(s_live.hidden));
+    const int gaze = s_live.gaze_x;
+    const int direction = gaze < 0 ? -1 : 1;
+    const int gaze_delta = gaze - s_late_idle.previous_gaze;
+    features[48] = live_limit(gaze * 4, -127, 127);
+    features[49] = live_limit(s_live.gaze_y * 4, -127, 127);
+    features[50] = live_limit(s_live.head_x * 6, -127, 127);
+    features[51] = live_limit(s_live.head_y * 6, -127, 127);
+    features[52] = live_limit(s_live.smile * 4, 0, 127);
+    features[53] = (int)s_live.display_openness - 127;
+    features[54] = live_limit(gaze_delta * 8, -127, 127);
+    features[55] = live_limit(((int)s_live.smile - s_late_idle.previous_smile) * 16, -127, 127);
+    features[56] = s_live_clock.style;
+    features[57] = (int)s_live_clock.accent * 2 - 127;
+    features[58] = live_limit(abs(gaze) * 5, 0, 127);
+    features[59] = live_limit((abs(gaze) - abs(s_live.gaze_y)) * 5, -127, 127);
+    features[60] = live_limit(direction * s_live.head_x * 7, -127, 127);
+    features[61] = live_limit(direction * gaze_delta * 10, -127, 127);
+    features[62] = live_limit(direction * s_late_idle.previous_gaze * 5, -127, 127);
+    features[63] = live_limit(s_expression.amount * 2, -127, 127);
+    s_late_idle.previous_gaze = gaze;
+    s_late_idle.previous_smile = s_live.smile;
+
+    const unsigned pose = s_lcd_pet.pet_hd.pose;
+    const bool along_gaze = pose == OPAL_PET_HD_NEUTRAL ||
+                            pose == (gaze < 0 ? OPAL_PET_HD_LOOK_LEFT : OPAL_PET_HD_LOOK_RIGHT);
+    const unsigned eligible = (along_gaze && abs(gaze) >= 5 && abs(gaze) <= 21 ? 1U : 0U) |
+                              (s_expression.amount <= 44 ? 2U : 0U);
+    const int64_t quiet_us = now - s_live_clock.last_contact;
+    const bool enabled = ready && s_lcd_pet_valid && !s_idle_demo.action && !s_idle_cue.action &&
+                         !s_late_idle.action && !s_pet.trace.deadline_us && s_live.display_openness >= 101 &&
+                         quiet_us >= 24000000 && s_late_idle.last_yawn_us &&
+                         now - s_late_idle.last_yawn_us >= 3000000 && s_arm_idle.next - now >= 1800000 &&
+                         (!s_arm_idle.last_cue || now - s_arm_idle.last_cue >= OPAL_IDLE_CUE_REFRACTORY_US);
+    const unsigned action = opal_idle_long_step(&s_late_idle.head, (uint32_t)(now / 1000), features, eligible, enabled);
+    if (!action) return;
+    s_late_idle.action = action;
+    s_late_idle.visible = 0;
+    opal_idle_cue_start(&s_idle_cue, now, action, 500, direction);
+    ESP_LOGI(TAG, "pet idle model: late %s after %lu ms quiet", idle_cue_name(action),
+             (unsigned long)(quiet_us / 1000));
 }
 
 static bool live_tick(int64_t now, const opal_board_input_t *board)
@@ -2016,6 +2103,8 @@ static bool live_tick(int64_t now, const opal_board_input_t *board)
     if (!s_pet.visible) {
         memset(&s_live_clock, 0, sizeof(s_live_clock));
         memset(&s_arm_idle, 0, sizeof(s_arm_idle));
+        idle_late_interrupt();
+        if (s_late_idle.sampled_tick) memset(&s_late_idle, 0, sizeof(s_late_idle));
         s_arm_resume_us = 0;
         return false;
     }
@@ -2356,15 +2445,15 @@ static void live_face(opal_pet_visual_t *pet, unsigned *eye, uint8_t *mouth,
     *eye = live_blend(lids, sizeof(lids), close * 30U / 100U, &motion->next_eye, &motion->eye_mix);
 }
 
-static unsigned idle_demo_change(opal_pet_visual_t pet, unsigned patches, bool ambient_brow, unsigned gain,
-                                 uint8_t mouth, const opal_ui_pet_motion_t *motion)
+static unsigned idle_cue_face_change(unsigned action, opal_pet_visual_t pet, unsigned patches, bool ambient_brow,
+                                     unsigned gain, uint8_t mouth, const opal_ui_pet_motion_t *motion)
 {
     unsigned base_eye;
     uint8_t base_mouth;
     opal_ui_pet_motion_t base = {0};
     live_face(&pet, &base_eye, &base_mouth, &base, patches, false, ambient_brow,
               gain, (opal_idle_cue_layers_t){0});
-    if (s_idle_demo.action == OPAL_PET_IDLE_PEEK)
+    if (action == OPAL_PET_IDLE_PEEK)
         return motion->gaze_patch != base.gaze_patch ? motion->gaze_mix + base.gaze_mix :
                abs((int)motion->gaze_mix - base.gaze_mix);
     if (mouth != base_mouth || motion->next_mouth != base.next_mouth)
@@ -2478,12 +2567,17 @@ static bool update_view(int64_t now, const opal_board_input_t *input)
     const unsigned arm_pose = arm_requested_pose(now);
     const bool arm_playing = s_arm.first_pose != 0;
     if (s_idle_demo.action && (!cue_ready || arm_playing || now >= s_idle_demo.deadline)) idle_demo_interrupt();
-    const unsigned cue = opal_idle_cue_sample(&s_idle_cue, now, cue_ready && !arm_playing);
+    const bool cue_allowed = cue_ready && !arm_playing;
+    const bool late_allowed = cue_allowed && s_ui.page == OPAL_UI_IDLE;
+    if (s_late_idle.action && (!late_allowed || now - s_idle_cue.began_us >= 2000000)) idle_late_interrupt();
+    if (continuous) idle_late_step(now, late_allowed);
+    const unsigned cue = opal_idle_cue_sample(&s_idle_cue, now, cue_allowed);
     const opal_idle_cue_layers_t idle_cue = {
         .peek = s_idle_cue.action == OPAL_PET_IDLE_PEEK ? (int)cue * s_idle_cue.direction : 0,
         .smile = s_idle_cue.action == OPAL_PET_IDLE_SMILE ? cue : 0,
     };
     s_idle_demo.frame_change = 0;
+    s_late_idle.frame_change = 0;
     const bool idle = ambient && !arm_playing;
     const unsigned resume_gain = s_arm_resume_us ? live_limit((now - s_arm_resume_us) / 1250, 0, 127) : 127;
     if (resume_gain == 127) s_arm_resume_us = 0;
@@ -2522,7 +2616,8 @@ static bool update_view(int64_t now, const opal_board_input_t *input)
         (void)live_mesh_pose(now, false, 0, 0);
     } else if (idle || anchored_touch) {
         if (anchored_touch) pet.dx = pet.dy = pet.scale = 0;
-        pet.pose = live_target_pose(poses, patches, now, anchored_touch, idle_cue.peek);
+        /* A late cue stays on the face layers, preserving mesh and yawn timing. */
+        pet.pose = live_target_pose(poses, patches, now, anchored_touch, s_late_idle.action ? 0 : idle_cue.peek);
     } else {
         (void)live_mesh_pose(now, false, 0, 0);
     }
@@ -2545,7 +2640,11 @@ static bool update_view(int64_t now, const opal_board_input_t *input)
         }
         live_face(&pet, &patch, &mouth, &live_motion, patches, anchored_touch, ambient_brow, resume_gain, idle_cue);
         if (s_idle_demo.action && cue)
-            s_idle_demo.frame_change = idle_demo_change(pet, patches, ambient_brow, resume_gain, mouth, &live_motion);
+            s_idle_demo.frame_change = idle_cue_face_change(s_idle_demo.action, pet, patches, ambient_brow,
+                                                            resume_gain, mouth, &live_motion);
+        if (s_late_idle.action && cue && !s_late_idle.visible)
+            s_late_idle.frame_change = idle_cue_face_change(s_late_idle.action, pet, patches, ambient_brow,
+                                                            resume_gain, mouth, &live_motion);
     }
     s_ambient_brow_selected = ambient_brow && live_motion.brow_mix != 0;
     const int hair_limit = 13 * OPAL_UI_PET_HAIR_UNITS;
@@ -2591,6 +2690,9 @@ static bool update_view(int64_t now, const opal_board_input_t *input)
         dirty |= phase != s_ui.loading_phase;
         s_ui.loading_phase = phase;
     }
+    const unsigned clip_for_ui = arm_interaction(s_arm.first_pose);
+    dirty |= clip_for_ui != s_ui.pet_clip;
+    s_ui.pet_clip = clip_for_ui;
     dirty |= pet.pose != s_ui.pet_pose || pet.action != s_ui.pet_action ||
              pet.effect != s_ui.pet_effect || pet.dx != s_ui.pet_dx ||
              pet.dy != s_ui.pet_dy || pet.scale != s_ui.pet_scale;
@@ -3005,6 +3107,7 @@ void opal_app_run(void)
                     if (!s_arm.first_pose && !s_diag_art_start && !s_diag_follow_start)
                         pet_lids_presented(done);
                     if (s_idle_demo.action) idle_demo_presented(done);
+                    if (s_late_idle.action) idle_late_presented();
                     if (motion_demo) diag_motion_presented(done);
                     if (s_ambient_brow_selected) {
                         s_live_perf.ambient_brow_frames += transferred;

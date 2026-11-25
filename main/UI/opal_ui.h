@@ -156,6 +156,7 @@ typedef struct {
     char clock[22], message[72];
     bool idle_blink_closed, photo_ready;
     uint8_t pet_pose, pet_action, pet_effect;
+    uint8_t pet_clip;
     int8_t pet_dx, pet_dy, pet_scale;
     int8_t pet_hair; /* OPAL_UI_PET_HAIR_UNITS per source pixel. */
     uint8_t pet_patch, pet_mouth;

@@ -1890,8 +1890,10 @@ static void mascot(canvas_t *c, const opal_ui_model_t *m)
     number(c, 395, 39, battery, 18, BLUE);
     number(c, 230, 17, clock, 35, WHITE);
     const unsigned action = m->pet_action < OPAL_PET_ACTION_COUNT ? m->pet_action : OPAL_PET_NONE;
+    const char *clip = m->pet_clip > OPAL_INTERACTION_NONE && m->pet_clip < OPAL_INTERACTION_COUNT
+                     ? pet_catalog_entries[m->pet_clip].title : NULL;
     roundrect(c, PET_GUIDE_X, PET_GUIDE_Y, PET_GUIDE_W, PET_GUIDE_H, 22, 22, SURFACE);
-    center(c, 221, 428, feedback[action], 16, action == OPAL_PET_NONE ? SOFT : BLUE);
+    center(c, 221, 428, clip ? clip : feedback[action], 16, clip || action != OPAL_PET_NONE ? BLUE : SOFT);
     icon(c, 343, PET_GUIDE_Y + PET_GUIDE_H / 2, ICON_NEXT, SOFT, SURFACE);
 }
 
@@ -2372,10 +2374,11 @@ esp_err_t opal_ui_render_pet_region(const opal_ui_model_t *m, const opal_ui_mode
         strncmp(m->clock, previous->clock, 5) != 0)
         return opal_ui_render(m);
 
+    const bool clip_changed = m->pet_clip != previous->pet_clip;
     if (!m->pet_hd.pixels || !previous->pet_hd.pixels ||
         m->pet_effect != previous->pet_effect ||
         (m->pet_effect && m->pet_action == OPAL_PET_FLICK && (m->pet_dx < 0) != (previous->pet_dx < 0)))
-        return render_rows(m, NULL, 38, 404);
+        return render_rows(m, NULL, 38, clip_changed ? PET_GUIDE_Y + PET_GUIDE_H : 404);
 
     int first = HEIGHT, end = 0;
     if (m->pet_hd.pixels != previous->pet_hd.pixels || m->pet_hd.atlas != previous->pet_hd.atlas ||
@@ -2387,7 +2390,10 @@ esp_err_t opal_ui_render_pet_region(const opal_ui_model_t *m, const opal_ui_mode
             pet_art_rows(previous, &first, &end);
         }
         /* A geometry switch still needs a physical frame acknowledgement. */
-        if (first >= end) return render_rows(m, NULL, 38, 404);
+        if (first >= end) {
+            first = 38;
+            end = 404;
+        }
     } else {
         const bool continuous = pet_uses_continuous(m), previous_continuous = pet_uses_continuous(previous);
         pet_changed_hair_rows(m, previous, continuous, previous_continuous, &first, &end);
@@ -2398,6 +2404,10 @@ esp_err_t opal_ui_render_pet_region(const opal_ui_model_t *m, const opal_ui_mode
             first = y + first * width / (int)OPAL_PET_HD_SIZE - 2;
             end = y + (end * width + OPAL_PET_HD_SIZE - 1) / OPAL_PET_HD_SIZE + 2;
         }
+    }
+    if (clip_changed) {
+        first = min(first, PET_GUIDE_Y);
+        end = max(end, PET_GUIDE_Y + PET_GUIDE_H);
     }
     if (first >= end) return ESP_OK;
     return render_rows(m, NULL, max(0, first) & ~1, min(HEIGHT, (end + 1) & ~1));
