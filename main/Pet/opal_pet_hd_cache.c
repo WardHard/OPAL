@@ -96,11 +96,11 @@ static bool key_failed(unsigned key)
 static bool adjacent_gesture_poses(unsigned a, unsigned b)
 {
     const unsigned lo = a < b ? a : b, hi = a < b ? b : a;
+    /* App playback order can interleave original and appended frame IDs.
+     * Any two distinct full interaction cels can be compared exactly. */
+    if (lo >= OPAL_PET_HD_INTERACTION_FIRST && hi < OPAL_PET_HD_MAX_POSES) return lo != hi;
     if (hi - lo != 1U) return false;
-    return (hi < OPAL_PET_HD_MAX_POSES && lo >= OPAL_PET_HD_INTERACTION_FIRST &&
-            (lo - OPAL_PET_HD_INTERACTION_FIRST) / OPAL_PET_HD_INTERACTION_CELS ==
-            (hi - OPAL_PET_HD_INTERACTION_FIRST) / OPAL_PET_HD_INTERACTION_CELS) ||
-           (lo >= OPAL_PET_HD_YAWN_LIFT && hi <= OPAL_PET_HD_YAWN_LOWER) ||
+    return (lo >= OPAL_PET_HD_YAWN_LIFT && hi <= OPAL_PET_HD_YAWN_LOWER) ||
            (lo >= OPAL_PET_HD_THUMB_LIFT && hi <= OPAL_PET_HD_THUMB_LOWER) ||
            (lo >= OPAL_PET_HD_REACH_LIFT && hi <= OPAL_PET_HD_REACH_LOWER);
 }

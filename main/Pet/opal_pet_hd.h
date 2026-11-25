@@ -55,7 +55,8 @@ enum {
     OPAL_PET_HD_REACH_LIFT = 56,
     OPAL_PET_HD_REACH_LOWER = 62,
     OPAL_PET_HD_INTERACTION_FIRST = 63,
-    OPAL_PET_HD_INTERACTION_CELS = 11,
+    OPAL_PET_HD_INTERACTION_CELS = 11, /* stable stride of the original pose ranges */
+    OPAL_PET_HD_INTERACTION_MAX_CELS = 15,
 };
 
 enum {

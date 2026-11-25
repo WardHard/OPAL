@@ -1,9 +1,13 @@
 #include "opal_pet_hd.h"
+#include "opal_pet_action_frames.h"
 
 #include <limits.h>
 #include <string.h>
 #include "esp_jpeg_dec.h"
 #include "esp_rom_crc.h"
+#ifdef OPAL_ACTION_ATLAS_CROP_REF
+#include "esp_heap_caps.h"
+#endif
 
 enum {
     HEADER_BYTES = 32,
@@ -14,6 +18,7 @@ enum {
     EYE_ROW_BYTES = 6,
     PATCH_DIRECTORY_HEADER_BYTES = 4,
     PATCH_DIRECTORY_ENTRY_BYTES = 8,
+    RGB565_ROW_BYTES = 2 * OPAL_PET_HD_SIZE,
 };
 
 static uint16_t read16(const uint8_t *p)
@@ -197,6 +202,34 @@ bool opal_pet_hd_open(opal_pet_hd_t *atlas, const uint8_t *data, size_t size)
     return true;
 }
 
+#ifdef OPAL_ACTION_ATLAS_CROP_REF
+_Static_assert((RGB565_ROW_BYTES & 15U) == 0, "Cropped JPEG destination must be 16-byte aligned");
+_Static_assert(OPAL_ACTION_ATLAS_CROP_MAX_TOP > 0 && OPAL_ACTION_ATLAS_CROP_MAX_TOP < OPAL_PET_HD_SIZE &&
+               (OPAL_ACTION_ATLAS_CROP_MAX_TOP & 15U) == 0, "Compact JPEG prefix height must be MCU aligned");
+_Static_assert(OPAL_ACTION_ATLAS_CROP_REF < OPAL_PET_HD_MAX_POSES, "Compact reference pose must be in the atlas");
+
+/* Owned only by the core-0 JPEG worker. This prefix belongs to the one pinned
+ * archive and remains valid when the current view buffers are released. */
+static uint8_t *s_crop_prefix;
+
+static bool prepare_crop_prefix(const opal_pet_hd_t *atlas, unsigned pose, unsigned rows, uint8_t *frame)
+{
+    if (!rows || rows > OPAL_ACTION_ATLAS_CROP_MAX_TOP || (rows & 15U) ||
+        pose < OPAL_ACTION_ATLAS_CROP_FIRST || pose == OPAL_ACTION_ATLAS_CROP_REF ||
+        atlas->size != OPAL_ACTION_ATLAS_BYTES || read32(atlas->data + 16U) != OPAL_ACTION_ATLAS_CRC)
+        return false;
+    if (s_crop_prefix) {
+        memcpy(frame, s_crop_prefix, rows * RGB565_ROW_BYTES);
+        return true;
+    }
+    if (!opal_pet_hd_decode(atlas, OPAL_ACTION_ATLAS_CROP_REF, frame, OPAL_PET_HD_FRAME_BYTES)) return false;
+    const size_t prefix_bytes = OPAL_ACTION_ATLAS_CROP_MAX_TOP * RGB565_ROW_BYTES;
+    s_crop_prefix = heap_caps_aligned_alloc(16, prefix_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (s_crop_prefix) memcpy(s_crop_prefix, frame, prefix_bytes);
+    return true;
+}
+#endif
+
 bool opal_pet_hd_decode(const opal_pet_hd_t *atlas, unsigned pose, uint8_t *frame, size_t capacity)
 {
     const uint8_t *entry = entry_at(atlas, pose);
@@ -212,11 +245,20 @@ bool opal_pet_hd_decode(const opal_pet_hd_t *atlas, unsigned pose, uint8_t *fram
     };
     jpeg_dec_header_info_t info = {0};
     int output_size = 0;
-    const bool ok = jpeg_dec_parse_header(decoder, &io, &info) == JPEG_ERR_OK &&
-                    info.width == OPAL_PET_HD_SIZE && info.height == OPAL_PET_HD_SIZE &&
-                    jpeg_dec_get_outbuf_len(decoder, &output_size) == JPEG_ERR_OK &&
-                    output_size == OPAL_PET_HD_FRAME_BYTES &&
-                    jpeg_dec_process(decoder, &io) == JPEG_ERR_OK;
+    bool ok = jpeg_dec_parse_header(decoder, &io, &info) == JPEG_ERR_OK &&
+              info.width == OPAL_PET_HD_SIZE && info.height > 0 && info.height <= OPAL_PET_HD_SIZE &&
+              jpeg_dec_get_outbuf_len(decoder, &output_size) == JPEG_ERR_OK &&
+              output_size == (int)(info.height * RGB565_ROW_BYTES);
+    if (ok && info.height != OPAL_PET_HD_SIZE) {
+#ifdef OPAL_ACTION_ATLAS_CROP_REF
+        const unsigned rows = OPAL_PET_HD_SIZE - info.height;
+        ok = prepare_crop_prefix(atlas, pose, rows, frame);
+        io.outbuf = frame + rows * RGB565_ROW_BYTES;
+#else
+        ok = false;
+#endif
+    }
+    ok = ok && jpeg_dec_process(decoder, &io) == JPEG_ERR_OK;
     jpeg_dec_close(decoder);
     return ok;
 }

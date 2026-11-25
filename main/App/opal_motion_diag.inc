@@ -11,10 +11,10 @@ static const struct {
 
 enum {
     MOTION_DEMO_CASES = sizeof(motion_case) / sizeof(motion_case[0]),
-    MOTION_DEMO_ALL_CELS = (1U << OPAL_PET_HD_INTERACTION_CELS) - 1U,
 };
 _Static_assert(MOTION_DEMO_CASES == OPAL_INTERACTION_DOWN - OPAL_INTERACTION_CROWN_SMILE + 1,
                "motion fixture list must follow the action table");
+_Static_assert(OPAL_PET_HD_INTERACTION_MAX_CELS <= 16, "motion demo holds 16 cel acknowledgements");
 
 static int live_limit(int value, int minimum, int maximum);
 
@@ -95,7 +95,9 @@ static bool diag_motion_input(int64_t now, bool visible, opal_board_input_t *inp
     const unsigned elapsed = (now - s_motion_demo.started_us) / 1000;
     const unsigned hold = motion_case[fixture].hold_ms;
     const bool down = elapsed < hold;
-    const bool baked = s_motion_demo.cels == MOTION_DEMO_ALL_CELS && s_motion_demo.neutral;
+    const unsigned count = action_clips[action].count;
+    const bool baked = count && count <= OPAL_PET_HD_INTERACTION_MAX_CELS &&
+                       s_motion_demo.cels == (1U << count) - 1U && s_motion_demo.neutral;
     const bool live = !s_motion_demo.cels && s_motion_demo.live_neutral;
     const bool passed = s_motion_demo.selected == action && (baked || live);
     if (!down && !s_motion_demo.down &&
@@ -119,9 +121,9 @@ static void diag_motion_presented(int64_t done)
     if (!s_motion_demo.started_us || !s_lcd_pet_valid || !s_lcd_pet.pet_hd.pixels) return;
     const unsigned action = s_motion_demo.action;
     const unsigned pose = s_lcd_pet.pet_hd.pose;
-    const unsigned first = action_clips[action].first;
-    if (first && pose >= first && pose - first < OPAL_PET_HD_INTERACTION_CELS)
-        s_motion_demo.cels |= 1U << (pose - first);
+    const action_clip_t *clip = &action_clips[action];
+    if (s_arm.clip == clip && s_arm.frame < clip->count && pose == action_clip_pose(clip, s_arm.frame))
+        s_motion_demo.cels |= 1U << s_arm.frame;
     const bool front = pose == OPAL_PET_HD_NEUTRAL && !s_lcd_pet.pet_hd.halfway;
     if (front && s_arm_resume_us == done) s_motion_demo.neutral = true;
 

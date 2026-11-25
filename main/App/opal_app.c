@@ -112,9 +112,30 @@ static const uint16_t arm_hold_ms[] = {42, 49, 58, 0, 58, 52, 48};
 static const uint16_t yawn_lower_ms[] = {78, 69, 57};
 typedef struct {
     uint8_t first, count, peak;
-    uint16_t hold_ms[OPAL_PET_HD_INTERACTION_CELS];
+    uint8_t poses[OPAL_PET_HD_INTERACTION_MAX_CELS];
+    uint16_t hold_ms[OPAL_PET_HD_INTERACTION_MAX_CELS];
 } action_clip_t;
-static const action_clip_t action_clips[OPAL_INTERACTION_COUNT] = OPAL_ACTION_FRAME_ENTRIES;
+static const action_clip_t action_clips[OPAL_INTERACTION_DOWN + 1] = OPAL_ACTION_FRAME_ENTRIES;
+
+static unsigned action_clip_pose(const action_clip_t *clip, unsigned frame)
+{
+    return clip->poses[0] ? clip->poses[frame] : clip->first + frame;
+}
+
+static bool action_clip_available(const action_clip_t *clip, unsigned poses)
+{
+    if (clip->count > OPAL_PET_HD_INTERACTION_MAX_CELS || clip->peak + 1U >= clip->count)
+        return false;
+    if (!clip->poses[0])
+        return clip->count <= OPAL_PET_HD_INTERACTION_CELS && clip->first + clip->count <= poses;
+    unsigned previous = 0;
+    for (unsigned i = 0; i < clip->count; ++i) {
+        const unsigned pose = clip->poses[i];
+        if (pose < OPAL_PET_HD_INTERACTION_FIRST || pose >= poses || pose == previous) return false;
+        previous = pose;
+    }
+    return true;
+}
 static const char *const action_names[OPAL_INTERACTION_COUNT] = {
     [OPAL_INTERACTION_CROWN_SMILE] = "crown-smile",
     [OPAL_INTERACTION_EYE_AVOID] = "eye-avoid",
@@ -349,7 +370,7 @@ static void model_refresh(void)
         if (poses > OPAL_PET_HD_REACH_LOWER) mask |= 1U << OPAL_INTERACTION_REACH;
         if (opal_pet_hd_cache_interactions_ready()) {
             for (unsigned i = OPAL_INTERACTION_CROWN_SMILE; i <= OPAL_INTERACTION_DOWN; ++i)
-                if (action_clips[i].count && action_clips[i].first + action_clips[i].count <= poses)
+                if (action_clip_available(&action_clips[i], poses))
                     mask |= 1U << i;
         }
         s_ui.pet_preview_mask = mask;
@@ -616,17 +637,17 @@ static const char *arm_name(unsigned first_pose)
 static bool arm_begin(unsigned first_pose, uint16_t peak_ms, int64_t now)
 {
     const action_clip_t *clip = NULL;
+    const unsigned poses = opal_pet_hd_cache_pose_count();
     if (first_pose >= OPAL_PET_HD_INTERACTION_FIRST) {
         const unsigned action = OPAL_INTERACTION_CROWN_SMILE +
                                 (first_pose - OPAL_PET_HD_INTERACTION_FIRST) / OPAL_PET_HD_INTERACTION_CELS;
         if (action > OPAL_INTERACTION_DOWN || !opal_pet_hd_cache_interactions_ready()) return false;
         clip = &action_clips[action];
-        if (clip->first != first_pose || clip->count != OPAL_PET_HD_INTERACTION_CELS ||
-            clip->peak >= clip->count - 1U) return false;
+        if (clip->first != first_pose || !action_clip_available(clip, poses)) return false;
     }
     const unsigned count = clip ? clip->count : ARM_FRAMES;
     if (s_arm.first_pose || s_ui.page != OPAL_UI_IDLE || s_screen_off ||
-        s_shutdown_deadline || opal_pet_hd_cache_pose_count() < first_pose + count) return false;
+        s_shutdown_deadline || (!clip && poses < first_pose + count)) return false;
     s_arm.clip = clip;
     s_arm.first_pose = first_pose;
     s_arm.frame_count = count;
@@ -647,8 +668,13 @@ static bool motion_begin(opal_pet_interaction_t action, int64_t now)
 {
     if (action < OPAL_INTERACTION_CROWN_SMILE || action > OPAL_INTERACTION_DOWN) return false;
     const action_clip_t *clip = &action_clips[action];
-    if (!clip->count || clip->peak >= OPAL_PET_HD_INTERACTION_CELS) return false;
+    if (!clip->count || clip->peak >= OPAL_PET_HD_INTERACTION_MAX_CELS) return false;
     return arm_begin(clip->first, clip->hold_ms[clip->peak], now);
+}
+
+static unsigned arm_pose_at(unsigned frame)
+{
+    return s_arm.clip ? action_clip_pose(s_arm.clip, frame) : s_arm.first_pose + frame;
 }
 
 static bool arm_cancel(const char *reason)
@@ -663,10 +689,11 @@ static bool arm_release_for_touch(int64_t now)
 {
     if (!s_arm.first_pose || s_arm.returning || s_arm.reverse) return false;
     const unsigned shown = s_lcd_pet.pet_hd.pose;
-    if (!s_lcd_pet_valid || !s_lcd_pet.pet_hd.pixels ||
-        shown < s_arm.first_pose || shown >= s_arm.first_pose + s_arm.frame_count)
+    if (!s_lcd_pet_valid || !s_lcd_pet.pet_hd.pixels || s_lcd_pet.pet_hd.halfway)
         return arm_cancel("touch before lift");
-    const unsigned frame = shown - s_arm.first_pose;
+    unsigned frame = 0;
+    while (frame < s_arm.frame_count && shown != arm_pose_at(frame)) ++frame;
+    if (frame == s_arm.frame_count) return arm_cancel("touch before lift");
     if (frame > s_arm.peak_frame) {
         if (s_arm.interrupted || s_arm.first_pose == OPAL_PET_HD_YAWN_LIFT) return false;
         s_arm.interrupted = true;
@@ -731,15 +758,15 @@ static unsigned arm_requested_pose(int64_t now)
             s_arm.returning = true;
         }
     }
-    return s_arm.returning ? OPAL_PET_HD_NEUTRAL : s_arm.first_pose + s_arm.frame;
+    return s_arm.returning ? OPAL_PET_HD_NEUTRAL : arm_pose_at(s_arm.frame);
 }
 
 static unsigned arm_prefetch_pose(void)
 {
     if (!s_arm.first_pose || s_arm.returning) return 0;
-    if (s_arm.entering) return s_arm.first_pose;
-    if (s_arm.reverse) return s_arm.frame ? s_arm.first_pose + s_arm.frame - 1 : 0;
-    return s_arm.frame + 1 < s_arm.frame_count ? s_arm.first_pose + s_arm.frame + 1 : 0;
+    if (s_arm.entering) return arm_pose_at(0);
+    if (s_arm.reverse) return s_arm.frame ? arm_pose_at(s_arm.frame - 1) : 0;
+    return s_arm.frame + 1 < s_arm.frame_count ? arm_pose_at(s_arm.frame + 1) : 0;
 }
 
 static void pet_presented(int64_t done)
@@ -753,7 +780,7 @@ static void pet_presented(int64_t done)
         memset(&s_arm, 0, sizeof(s_arm));
         s_arm_resume_us = done;
     } else if (s_arm.first_pose && !s_arm.hold_until && s_lcd_pet_valid && !s_lcd_pet.pet_hd.halfway) {
-        const unsigned stage = s_arm.first_pose + s_arm.frame;
+        const unsigned stage = arm_pose_at(s_arm.frame);
         if (s_lcd_pet.pet_hd.pose == stage && s_lcd_pet.pet_pose == stage) {
             uint16_t hold = s_arm.reverse ? 42 :
                             s_arm.clip ? s_arm.clip->hold_ms[s_arm.frame] : arm_hold_ms[s_arm.frame];
