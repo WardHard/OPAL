@@ -51,7 +51,7 @@ idf_component_register(
         ${opal_dap_sources}
     INCLUDE_DIRS . App ScreenDriver assets Board Tools UI Photo Pet
     PRIV_INCLUDE_DIRS ${opal_dap_includes}
-    EMBED_FILES assets/boot.opal assets/photo.opj assets/pet-art-halfway.opj
+    EMBED_FILES assets/boot.opal assets/photo.opj
     PRIV_REQUIRES
         esp_driver_gpio
         esp_driver_uart

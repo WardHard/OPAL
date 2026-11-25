@@ -163,6 +163,8 @@ typedef struct {
     uint16_t pet_interactions;
     uint32_t pet_preview_mask;
     uint8_t pet_guide_tab, pet_preview_action;
+    uint8_t pet_map_region;
+    bool pet_guide_map;
     opal_pet_hd_view_t pet_hd;
     uint8_t found_page, edit_field, edit_value, edit_digits;
     bool pick_scl, output_high;

@@ -1706,6 +1706,11 @@ enum {
     PET_CATALOG_TOP = 124, PET_CATALOG_STEP = 62, PET_CATALOG_HEIGHT = 54,
     PET_CATALOG_TAB_Y = 73, PET_CATALOG_TAB_STEP = 104, PET_CATALOG_TAB_W = 100,
     PET_CATALOG_TAB_H = 40, PET_CATALOG_GROUPS = 4,
+    PET_MAP_ENTRY_X = 362, PET_MAP_ENTRY_Y = 23, PET_MAP_ENTRY_W = 74, PET_MAP_ENTRY_H = 42,
+    PET_MAP_ART_X = 126, PET_MAP_ART_Y = 66, PET_MAP_ART_SIZE = 208,
+    PET_MAP_CHIP_Y = 282, PET_MAP_CHIP_STEP = 46, PET_MAP_CHIP_W = 100, PET_MAP_CHIP_H = 40,
+    PET_MAP_ACTION_Y = 382, PET_MAP_ACTION_H = 56, PET_MAP_ACTION_W = 202,
+    PET_MAP_COLS = 4,
 };
 
 static const struct {
@@ -1751,12 +1756,67 @@ static bool pet_has_catalog(const opal_ui_model_t *m)
     return (m->pet_preview_mask & added) != 0;
 }
 
+static const struct {
+    const char *label;
+    uint8_t tap, hold;
+    uint16_t x, y;
+} pet_map_regions[] = {
+    {"头顶", OPAL_INTERACTION_CROWN_SMILE, OPAL_INTERACTION_CLAP, 151, 42},
+    {"眼睛", OPAL_INTERACTION_EYE_AVOID, OPAL_INTERACTION_NONE, 198, 165},
+    {"左脸", OPAL_INTERACTION_LEFT_SHY, OPAL_INTERACTION_NONE, 116, 198},
+    {"右脸", OPAL_INTERACTION_RIGHT_PUFF, OPAL_INTERACTION_NONE, 207, 202},
+    {"头发", OPAL_INTERACTION_TILT, OPAL_INTERACTION_NONE, 84, 123},
+    {"发带", OPAL_INTERACTION_RIBBON_LOOK, OPAL_INTERACTION_POINT, 252, 125},
+    {"下巴", OPAL_INTERACTION_NOD, OPAL_INTERACTION_HEART, 161, 235},
+    {"右肩", OPAL_INTERACTION_WAVE, OPAL_INTERACTION_FIST, 240, 278},
+};
+
+static unsigned pet_map_selected(const opal_ui_model_t *m)
+{
+    return m->pet_map_region < sizeof(pet_map_regions) / sizeof(pet_map_regions[0]) ? m->pet_map_region : 0;
+}
+
+static void pet_touch_map(canvas_t *c, const opal_ui_model_t *m)
+{
+    const unsigned selected = pet_map_selected(m);
+    icon_button(c, 24, 19, 50, ICON_BACK, SURFACE, WHITE);
+    center(c, 230, 30, "触摸位置", 29, WHITE);
+    disc(c, 230, 169, 102, RING);
+    portrait(c, PET_MAP_ART_X, PET_MAP_ART_Y, PET_MAP_ART_SIZE, false);
+    const int x = PET_MAP_ART_X + pet_map_regions[selected].x * PET_MAP_ART_SIZE / OPAL_PET_HD_SIZE;
+    const int y = PET_MAP_ART_Y + pet_map_regions[selected].y * PET_MAP_ART_SIZE / OPAL_PET_HD_SIZE;
+    arc(c, x, y, 11, 0, 360, 5, BLACK);
+    arc(c, x, y, 11, 0, 360, 2, BLUE);
+
+    for (unsigned i = 0; i < sizeof(pet_map_regions) / sizeof(pet_map_regions[0]); ++i) {
+        const int left = 24 + (int)(i % PET_MAP_COLS) * PET_CATALOG_TAB_STEP;
+        const int top = PET_MAP_CHIP_Y + (int)(i / PET_MAP_COLS) * PET_MAP_CHIP_STEP;
+        roundrect(c, left, top, PET_MAP_CHIP_W, PET_MAP_CHIP_H, 19, 19, selected == i ? BLUE : SURFACE);
+        center(c, left + PET_MAP_CHIP_W / 2, top + 11, pet_map_regions[i].label, 18,
+               selected == i ? BLUE_TEXT : SOFT);
+    }
+
+    const unsigned actions[] = {pet_map_regions[selected].tap, pet_map_regions[selected].hold};
+    const int width = actions[1] ? PET_MAP_ACTION_W : 412;
+    for (unsigned i = 0; i < sizeof(actions) / sizeof(actions[0]) && actions[i]; ++i) {
+        const int left = 24 + (int)i * (412 - PET_MAP_ACTION_W);
+        const bool enabled = (m->pet_preview_mask & (1U << actions[i])) != 0;
+        const uint16_t background = enabled ? (i ? BLUE_LOW : BLUE) : SURFACE;
+        const uint16_t foreground = enabled ? (i ? BLUE : BLUE_TEXT) : MUTED;
+        roundrect(c, left, PET_MAP_ACTION_Y, width, PET_MAP_ACTION_H, 24, 24, background);
+        center(c, left + width / 2, PET_MAP_ACTION_Y + 8, pet_catalog_entries[actions[i]].title, 19, foreground);
+        center(c, left + width / 2, PET_MAP_ACTION_Y + 32, i ? "主页长按" : "主页轻点", 14, foreground);
+    }
+}
+
 static void pet_catalog(canvas_t *c, const opal_ui_model_t *m)
 {
     static const char *const tabs[PET_CATALOG_GROUPS] = {"脸部", "周围", "按住", "手势"};
     const unsigned selected = m->pet_guide_tab < PET_CATALOG_GROUPS ? m->pet_guide_tab : 0;
     icon_button(c, 24, 19, 50, ICON_BACK, SURFACE, WHITE);
     center(c, 230, 30, "互动指南", 29, WHITE);
+    roundrect(c, PET_MAP_ENTRY_X, PET_MAP_ENTRY_Y, PET_MAP_ENTRY_W, PET_MAP_ENTRY_H, 20, 20, BLUE_LOW);
+    center(c, PET_MAP_ENTRY_X + PET_MAP_ENTRY_W / 2, PET_MAP_ENTRY_Y + 13, "位置", 17, BLUE);
     for (unsigned i = 0; i < PET_CATALOG_GROUPS; ++i) {
         const int x = 24 + (int)i * PET_CATALOG_TAB_STEP;
         const uint16_t bg = selected == i ? BLUE : SURFACE;
@@ -1786,7 +1846,8 @@ static void pet_catalog(canvas_t *c, const opal_ui_model_t *m)
 static void pet_guide(canvas_t *c, const opal_ui_model_t *m)
 {
     if (pet_has_catalog(m)) {
-        pet_catalog(c, m);
+        if (m->pet_guide_map) pet_touch_map(c, m);
+        else pet_catalog(c, m);
         return;
     }
     head(c, m, "互动指南");
@@ -2437,7 +2498,10 @@ static opal_ui_action_t back_to(opal_ui_model_t *m)
     case OPAL_UI_APPS_TOOLS:
     case OPAL_UI_APPS_MORE: return nav(m, OPAL_UI_IDLE);
     case OPAL_UI_IDLE: return OPAL_UI_NONE;
-    case OPAL_UI_PET_GUIDE: return nav(m, OPAL_UI_IDLE);
+    case OPAL_UI_PET_GUIDE:
+        if (!m->pet_guide_map) return nav(m, OPAL_UI_IDLE);
+        m->pet_guide_map = false;
+        return OPAL_UI_NAV;
     case OPAL_UI_STOPWATCH:
     case OPAL_UI_COUNTER:
     case OPAL_UI_FOCUS:
@@ -3021,6 +3085,33 @@ opal_ui_action_t opal_ui_touch(opal_ui_model_t *m, uint16_t x, uint16_t y)
         break;
     case OPAL_UI_PET_GUIDE:
         if (pet_has_catalog(m)) {
+            if (m->pet_guide_map) {
+                for (unsigned i = 0; i < sizeof(pet_map_regions) / sizeof(pet_map_regions[0]); ++i) {
+                    const int left = 24 + (int)(i % PET_MAP_COLS) * PET_CATALOG_TAB_STEP;
+                    const int top = PET_MAP_CHIP_Y + (int)(i / PET_MAP_COLS) * PET_MAP_CHIP_STEP;
+                    if (hit(p, left, top, PET_MAP_CHIP_W, PET_MAP_CHIP_H)) {
+                        if (m->pet_map_region == i) return OPAL_UI_NONE;
+                        m->pet_map_region = i;
+                        return OPAL_UI_NAV;
+                    }
+                }
+                const unsigned region = pet_map_selected(m);
+                const unsigned hold = pet_map_regions[region].hold;
+                unsigned action = OPAL_INTERACTION_NONE;
+                if (hit(p, 24, PET_MAP_ACTION_Y, hold ? PET_MAP_ACTION_W : 412, PET_MAP_ACTION_H))
+                    action = pet_map_regions[region].tap;
+                else if (hold && hit(p, 234, PET_MAP_ACTION_Y, PET_MAP_ACTION_W, PET_MAP_ACTION_H))
+                    action = hold;
+                if (action && (m->pet_preview_mask & (1U << action))) {
+                    m->pet_preview_action = action;
+                    return OPAL_UI_PREVIEW_INTERACTION;
+                }
+                return OPAL_UI_NONE;
+            }
+            if (hit(p, PET_MAP_ENTRY_X, PET_MAP_ENTRY_Y, PET_MAP_ENTRY_W, PET_MAP_ENTRY_H)) {
+                m->pet_guide_map = true;
+                return OPAL_UI_NAV;
+            }
             for (unsigned i = 0; i < PET_CATALOG_GROUPS; ++i)
                 if (hit(p, 24 + (int)i * PET_CATALOG_TAB_STEP, PET_CATALOG_TAB_Y,
                         PET_CATALOG_TAB_W, PET_CATALOG_TAB_H)) {

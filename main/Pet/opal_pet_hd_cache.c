@@ -16,12 +16,15 @@
 enum {
     STACK_BYTES = 4096, NO_KEY = UINT16_MAX, HALF_KEY = 256, LEGACY_SLOT_BYTES = 0x50000,
     STOCK_OTA_BYTES = 0x800000, STOCK_ART_OFFSET = 0x0A0000, STOCK_ART_BYTES = OPAL_PET_HD_ASSET_LIMIT,
+    STOCK_PROVISIONED_ART_BYTES = 0x6B3000, ART_SECTOR_BYTES = 4096,
     PREVIOUS_ART_OFFSET = 0x5A0000, PREVIOUS_ART_BYTES = 0x155000,
     FALLBACK_SLOTS = 2, RESIDENT_SLOTS = 6, HALFWAY_SLOTS = 10, PREFETCH_SLOTS = 11,
     NO_SLOT = PREFETCH_SLOTS,
     RESIDENT_HEADROOM_BYTES = 64 * 1024, WARM_DWELL_US = 60000,
     HALFWAY_DWELL_US = 26000, INTERMEDIATE_TIMEOUT_US = 180000,
-    MAIN_ASSET_BYTES = 2094694, HALFWAY_ASSET_BYTES = 279664,
+    HALFWAY_ASSET_BYTES = 279664,
+    HALFWAY_BUNDLE_OFFSET = (OPAL_ACTION_ATLAS_BYTES + ART_SECTOR_BYTES - 1U) & ~(ART_SECTOR_BYTES - 1U),
+    STOCK_BUNDLE_BYTES = HALFWAY_BUNDLE_OFFSET + HALFWAY_ASSET_BYTES,
     POSE_WORDS = (OPAL_PET_HD_MAX_POSES + 63U) / 64U,
 };
 
@@ -55,7 +58,7 @@ static StaticQueue_t s_request_queue, s_result_queue;
 static uint8_t s_request_storage[sizeof(decode_request_t)] __attribute__((aligned(4)));
 static uint8_t s_result_storage[sizeof(decode_result_t)] __attribute__((aligned(4)));
 static QueueHandle_t s_requests, s_results;
-static bool s_ready, s_visible, s_memory_failed, s_interactions_ready;
+static bool s_ready, s_visible, s_memory_failed, s_interactions_ready, s_halfway_bundled;
 /* Only the UI owner accesses slot metadata. Until the one outstanding result
  * arrives, core 0 owns its destination and can read the immutable source slot.
  * No new decode or buffer close can recycle either slot during that interval. */
@@ -69,6 +72,7 @@ static uint64_t s_invalid_poses[2][POSE_WORDS], s_reported_poses[2][POSE_WORDS];
 static bool s_skip_intermediate;
 _Static_assert(OPAL_PET_HD_MAX_POSES < HALF_KEY, "pose index must fit below the half-angle flag");
 _Static_assert(STOCK_ART_OFFSET + STOCK_ART_BYTES <= STOCK_OTA_BYTES, "archive must fit inactive slot");
+_Static_assert(STOCK_BUNDLE_BYTES <= STOCK_PROVISIONED_ART_BYTES, "sidecar must fit verified art carve");
 _Static_assert(OPAL_PET_HD_FRAME_BYTES % 16U == 0, "resident decode destinations need 16-byte alignment");
 
 static unsigned key_pose(unsigned key)
@@ -170,19 +174,27 @@ static bool map_atlas(const esp_partition_t *part, size_t offset, size_t size, b
     return false;
 }
 
-static bool map_extended_atlas(const esp_partition_t *part, size_t offset, size_t capacity)
+static bool map_extended_atlas(const esp_partition_t *part, size_t offset, size_t capacity, bool stock_current)
 {
     uint8_t header[OPAL_PET_HD_HEADER_PREFIX_BYTES];
     if (esp_partition_read(part, offset, header, sizeof(header)) != ESP_OK) return false;
     const size_t size = opal_pet_hd_extended_size(header);
-    return size && size <= capacity && map_atlas(part, offset, size, false);
+    if (!size || size > capacity) return false;
+    /* Only the stock current archive has the separate matching companion.
+     * A failed larger mapping must not prevent use of the main atlas. */
+    if (stock_current && size == OPAL_ACTION_ATLAS_BYTES &&
+        STOCK_BUNDLE_BYTES <= capacity && map_atlas(part, offset, STOCK_BUNDLE_BYTES, false)) {
+        s_halfway_bundled = true;
+        return true;
+    }
+    return map_atlas(part, offset, size, false);
 }
 
 static const esp_partition_t *find_extended_atlas(const esp_partition_t *running)
 {
     const esp_partition_t *part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA,
                                                            ESP_PARTITION_SUBTYPE_ANY, "petart");
-    if (part && map_extended_atlas(part, 0, part->size)) return part;
+    if (part && map_extended_atlas(part, 0, part->size, false)) return part;
 
     /* On the stock layout the installer can provision an erased range in the
      * inactive slot. An OTA image takes precedence over the external atlas. */
@@ -192,8 +204,8 @@ static const esp_partition_t *find_extended_atlas(const esp_partition_t *running
     if (!part || part->size != STOCK_OTA_BYTES || running->size != STOCK_OTA_BYTES ||
         esp_partition_read(part, 0, &image_magic, sizeof(image_magic)) != ESP_OK || image_magic == ESP_IMAGE_HEADER_MAGIC)
         return NULL;
-    if (map_extended_atlas(part, STOCK_ART_OFFSET, STOCK_ART_BYTES)) return part;
-    return map_extended_atlas(part, PREVIOUS_ART_OFFSET, PREVIOUS_ART_BYTES) ? part : NULL;
+    if (map_extended_atlas(part, STOCK_ART_OFFSET, STOCK_ART_BYTES, true)) return part;
+    return map_extended_atlas(part, PREVIOUS_ART_OFFSET, PREVIOUS_ART_BYTES, false) ? part : NULL;
 }
 
 static uint32_t archive_crc(const uint8_t *header)
@@ -202,30 +214,23 @@ static uint32_t archive_crc(const uint8_t *header)
            ((uint32_t)header[18] << 16) | ((uint32_t)header[19] << 24);
 }
 
-#if !CONFIG_SPIRAM_RODATA
-static const uint32_t main_asset_crc = UINT32_C(0xb6148d95);
-static const uint32_t halfway_asset_crc = UINT32_C(0x8d8dbf8b);
-extern const uint8_t halfway_start[] asm("_binary_pet_art_halfway_opj_start");
-extern const uint8_t halfway_end[] asm("_binary_pet_art_halfway_opj_end");
-#endif
-
 static void open_halfway_atlas(void)
 {
-    /* The embedded compressed companion occupies flash in the TEXT-only build. */
-#if !CONFIG_SPIRAM_RODATA
-    const size_t size = (uintptr_t)halfway_end - (uintptr_t)halfway_start;
-    const uint32_t main_crc = archive_crc(s_atlas.data);
-    const bool base = s_atlas.size == MAIN_ASSET_BYTES && main_crc == main_asset_crc;
-    if ((base || s_interactions_ready) &&
-        size == HALFWAY_ASSET_BYTES && archive_crc(halfway_start) == halfway_asset_crc &&
-        opal_pet_hd_open(&s_halfway_atlas, halfway_start, size)) {
-        ESP_LOGI(TAG, "verified four matching half-angle views and cross-direction gaze");
+    if (!s_interactions_ready) return;
+    if (s_halfway_bundled) {
+        const uint8_t *halfway = s_atlas.data + HALFWAY_BUNDLE_OFFSET;
+        if (archive_crc(halfway) == UINT32_C(0x8d8dbf8b) &&
+            opal_pet_hd_open(&s_halfway_atlas, halfway, HALFWAY_ASSET_BYTES)) {
+            ESP_LOGI(TAG, "verified four matching half-angle views and cross-direction gaze");
+            return;
+        }
     }
-#endif
+    ESP_LOGW(TAG, "half-angle sidecar unavailable; use outer views");
 }
 
 bool opal_pet_hd_cache_init(void)
 {
+    s_halfway_bundled = false;
     const esp_partition_t *running = esp_ota_get_running_partition();
     const esp_partition_t *part = find_extended_atlas(running);
     if (!part) {
