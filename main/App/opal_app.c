@@ -105,7 +105,13 @@ static struct {
 static int64_t s_power_refresh;
 static opal_pet_expression_t s_expression;
 static const uint16_t arm_hold_ms[] = {42, 49, 58, 0, 58, 52, 48};
-enum { ARM_FRAMES = sizeof(arm_hold_ms) / sizeof(arm_hold_ms[0]), ARM_PEAK = 3 };
+static const uint16_t yawn_lower_ms[] = {78, 69, 57};
+enum {
+    ARM_FRAMES = sizeof(arm_hold_ms) / sizeof(arm_hold_ms[0]), ARM_PEAK = 3,
+    YAWN_PREVIEW_MS = 560, YAWN_COVER_MIN_MS = 350,
+};
+_Static_assert(sizeof(yawn_lower_ms) / sizeof(yawn_lower_ms[0]) == ARM_FRAMES - ARM_PEAK - 1,
+               "yawn recovery timing must cover every lowering frame");
 _Static_assert(OPAL_PET_HD_YAWN_LOWER - OPAL_PET_HD_YAWN_LIFT + 1 == ARM_FRAMES &&
                OPAL_PET_HD_THUMB_LOWER - OPAL_PET_HD_THUMB_LIFT + 1 == ARM_FRAMES &&
                OPAL_PET_HD_REACH_LOWER - OPAL_PET_HD_REACH_LIFT + 1 == ARM_FRAMES,
@@ -588,6 +594,15 @@ static bool arm_release_for_touch(int64_t now)
     const unsigned frame = shown - s_arm.first_pose;
     if (frame > ARM_PEAK) return false;
     s_arm.interrupted = true;
+    if (frame == ARM_PEAK && s_arm.frame == ARM_PEAK && s_arm.hold_until &&
+        s_arm.first_pose == OPAL_PET_HD_YAWN_LIFT && s_arm.peak_ms >= YAWN_COVER_MIN_MS) {
+        const int64_t earliest = s_arm.hold_until - (int64_t)(s_arm.peak_ms - YAWN_COVER_MIN_MS) * 1000;
+        if (now < earliest) {
+            s_arm.peak_ms = YAWN_COVER_MIN_MS;
+            s_arm.hold_until = earliest;
+            return true;
+        }
+    }
     if (frame == ARM_PEAK) {
         s_arm.frame = ARM_PEAK + 1;
     } else if (frame) {
@@ -652,7 +667,9 @@ static void pet_presented(int64_t done)
     } else if (s_arm.first_pose && !s_arm.hold_until && s_lcd_pet_valid && !s_lcd_pet.pet_hd.halfway) {
         const unsigned stage = s_arm.first_pose + s_arm.frame;
         if (s_lcd_pet.pet_hd.pose == stage && s_lcd_pet.pet_pose == stage) {
-            const uint16_t hold = s_arm.reverse ? 42 : arm_hold_ms[s_arm.frame];
+            uint16_t hold = s_arm.reverse ? 42 : arm_hold_ms[s_arm.frame];
+            if (!s_arm.reverse && s_arm.first_pose == OPAL_PET_HD_YAWN_LIFT && s_arm.frame > ARM_PEAK)
+                hold = yawn_lower_ms[s_arm.frame - ARM_PEAK - 1U];
             s_arm.hold_until = done + (int64_t)(hold ? hold : s_arm.peak_ms) * 1000;
             ESP_LOGI(TAG, "arm clip: %s frame=%u stage=%u", arm_name(s_arm.first_pose),
                      s_arm.frame + 1U, stage);
@@ -1330,7 +1347,7 @@ static bool diag_poll(int64_t now, bool interrupt_demo, bool touch_only)
             else if (!strcmp(s_diag_line, "opal reach-demo")) arm = OPAL_PET_HD_REACH_LIFT;
             (void)opal_smart_home_ingest(&s_smart_home, s_diag_line, now);
             if (arm) {
-                const uint16_t peak = arm == OPAL_PET_HD_YAWN_LIFT ? 370 :
+                const uint16_t peak = arm == OPAL_PET_HD_YAWN_LIFT ? YAWN_PREVIEW_MS :
                                       arm == OPAL_PET_HD_THUMB_LIFT ? 276 : 210;
                 if (!interrupt_demo && arm_begin(arm, peak, now)) {
                     changed |= diag_touch_cancel(now);
@@ -1746,7 +1763,7 @@ static void arm_idle_propose(int64_t now)
     s_arm_idle.previous = choice.action;
     s_arm_idle.next = now + (int64_t)choice.interval_ms * 1000;
     if (choice.action == OPAL_PET_IDLE_DROWSY) {
-        const uint16_t peak = 220U + choice.dwell_ms / 3U;
+        const uint16_t peak = 460U + choice.dwell_ms / 5U;
         if (arm_begin(OPAL_PET_HD_YAWN_LIFT, peak, now))
             ESP_LOGI(TAG, "pet idle model: yawn after %lu ms quiet", (unsigned long)inactive_ms);
     }
@@ -2449,7 +2466,7 @@ static esp_err_t action(opal_ui_action_t command)
     case OPAL_UI_PREVIEW_REACH:
     case OPAL_UI_PREVIEW_YAWN: {
         static const uint8_t poses[] = {OPAL_PET_HD_THUMB_LIFT, OPAL_PET_HD_REACH_LIFT, OPAL_PET_HD_YAWN_LIFT};
-        static const uint16_t holds[] = {276, 210, 370};
+        static const uint16_t holds[] = {276, 210, YAWN_PREVIEW_MS};
         const unsigned item = command - OPAL_UI_PREVIEW_THUMB;
         s_ui.page = OPAL_UI_IDLE;
         if (!arm_begin(poses[item], holds[item], esp_timer_get_time())) s_ui.page = OPAL_UI_PET_GUIDE;
