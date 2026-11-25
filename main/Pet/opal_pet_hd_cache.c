@@ -10,6 +10,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
+#include <string.h>
 
 enum {
     STACK_BYTES = 4096, NO_KEY = 255, HALF_KEY = 64, LEGACY_SLOT_BYTES = 0x50000,
@@ -25,17 +26,21 @@ enum {
 typedef struct {
     uint8_t *buffer;
     unsigned key;
+    const uint8_t *from_pixels;
+    unsigned from_pose;
 } decode_request_t;
 
 typedef struct {
     unsigned key, microseconds;
     bool valid;
+    opal_pet_hd_row_delta_t row_delta;
 } decode_result_t;
 
 typedef struct {
     uint8_t *pixels;
     unsigned key;
     uint32_t last_used;
+    opal_pet_hd_row_delta_t row_delta;
 } cache_slot_t;
 
 static const char *TAG = "pet_hd";
@@ -49,8 +54,9 @@ static uint8_t s_request_storage[sizeof(decode_request_t)] __attribute__((aligne
 static uint8_t s_result_storage[sizeof(decode_result_t)] __attribute__((aligned(4)));
 static QueueHandle_t s_requests, s_results;
 static bool s_ready, s_visible, s_memory_failed;
-/* Only the UI owner accesses slot metadata. Core 0 owns the one queued
- * destination until the result is delivered, even after the page is left. */
+/* Only the UI owner accesses slot metadata. Until the one outstanding result
+ * arrives, core 0 owns its destination and can read the immutable source slot.
+ * No new decode or buffer close can recycle either slot during that interval. */
 static cache_slot_t s_slots[PREFETCH_SLOTS];
 static uint8_t *s_resident;
 static unsigned s_slot_count, s_front = NO_SLOT, s_pending = NO_SLOT, s_last_pose = NO_KEY;
@@ -83,6 +89,51 @@ static bool key_failed(unsigned key)
     return (s_invalid_poses[!!(key & HALF_KEY)] & (UINT64_C(1) << key_pose(key))) != 0;
 }
 
+static bool adjacent_gesture_poses(unsigned a, unsigned b)
+{
+    const unsigned lo = a < b ? a : b, hi = a < b ? b : a;
+    if (hi - lo != 1U) return false;
+    return (lo >= OPAL_PET_HD_YAWN_LIFT && hi <= OPAL_PET_HD_YAWN_LOWER) ||
+           (lo >= OPAL_PET_HD_THUMB_LIFT && hi <= OPAL_PET_HD_THUMB_LOWER) ||
+           (lo >= OPAL_PET_HD_REACH_LIFT && hi <= OPAL_PET_HD_REACH_LOWER);
+}
+
+static bool gesture_row_equal(const decode_request_t *request, unsigned row)
+{
+    unsigned old_count, new_count;
+    const uint8_t *old_runs = opal_pet_hd_alpha_runs(&s_atlas, request->from_pose, row, &old_count);
+    const uint8_t *new_runs = opal_pet_hd_alpha_runs(&s_atlas, request->key, row, &new_count);
+    if (!old_runs || !new_runs || old_count != new_count || memcmp(old_runs, new_runs, old_count))
+        return false;
+
+    /* opal_pet_hd_open already validated the row's tokens and total width.
+     * RGB at zero-alpha pixels is unobservable. Compare only visible spans. */
+    const uint8_t *old_colors = request->from_pixels + row * OPAL_PET_HD_SIZE * 2U;
+    const uint8_t *new_colors = request->buffer + row * OPAL_PET_HD_SIZE * 2U;
+    unsigned x = 0, first = 0;
+    for (unsigned i = 0; i < old_count; ++i) {
+        const unsigned token = old_runs[i];
+        if (token < 128U) {
+            if (x > first && memcmp(old_colors + 2U * first, new_colors + 2U * first, 2U * (x - first)))
+                return false;
+            x += token + 1U;
+            first = x;
+        } else {
+            x += token < 240U ? token - 127U : 1U;
+        }
+    }
+    return x == first || memcmp(old_colors + 2U * first, new_colors + 2U * first, 2U * (x - first)) == 0;
+}
+
+static opal_pet_hd_row_delta_t gesture_changed_rows(const decode_request_t *request)
+{
+    unsigned first = 0, end = OPAL_PET_HD_SIZE;
+    while (first < end && gesture_row_equal(request, first)) ++first;
+    if (first == end) return (opal_pet_hd_row_delta_t){0};
+    while (end > first + 1U && gesture_row_equal(request, end - 1U)) --end;
+    return (opal_pet_hd_row_delta_t){request->from_pixels, first, end, request->from_pose};
+}
+
 static void decode_task(void *context)
 {
     (void)context;
@@ -92,9 +143,10 @@ static void decode_task(void *context)
         const int64_t start = esp_timer_get_time();
         const bool valid = opal_pet_hd_decode(key_atlas(request.key), key_pose(request.key),
                                               request.buffer, OPAL_PET_HD_FRAME_BYTES);
-        const decode_result_t result = {
-            request.key, (unsigned)(esp_timer_get_time() - start), valid,
+        decode_result_t result = {
+            .key = request.key, .microseconds = (unsigned)(esp_timer_get_time() - start), .valid = valid,
         };
+        if (valid && request.from_pixels) result.row_delta = gesture_changed_rows(&request);
         xQueueOverwrite(s_results, &result);
     }
 }
@@ -284,11 +336,17 @@ static unsigned free_destination(bool warm)
 
 static void request_pose(unsigned key, bool warm)
 {
+    if (s_pending != NO_SLOT) return;
     const unsigned slot = free_destination(warm);
     if (slot == NO_SLOT) return;
-    const decode_request_t request = {s_slots[slot].pixels, key};
+    decode_request_t request = {.buffer = s_slots[slot].pixels, .key = key};
+    if (s_front != NO_SLOT && adjacent_gesture_poses(s_slots[s_front].key, key)) {
+        request.from_pixels = s_slots[s_front].pixels;
+        request.from_pose = s_slots[s_front].key;
+    }
     if (xQueueSend(s_requests, &request, 0) == pdTRUE) {
         s_slots[slot].key = NO_KEY;
+        s_slots[slot].row_delta = (opal_pet_hd_row_delta_t){0};
         s_pending = slot;
     }
 }
@@ -309,6 +367,7 @@ static void receive_pose(bool visible)
     }
     if (!visible) return;
     s_slots[slot].key = result.key;
+    s_slots[slot].row_delta = result.row_delta;
     if (!(s_reported_poses[source] & pose_bit)) {
         s_reported_poses[source] |= pose_bit;
         ESP_LOGI(TAG, "pose %u/%u decoded in %u us on core 0", source, pose, result.microseconds);
@@ -436,6 +495,7 @@ opal_pet_hd_view_t opal_pet_hd_cache_view(void)
         .atlas = key_atlas(key), .pixels = s_slots[s_front].pixels, .pose = pose,
         .halfway = !!(key & HALF_KEY),
         .gaze_atlas = directional_pose(pose) && s_halfway_atlas.data ? &s_halfway_atlas : NULL,
+        .row_delta = s_slots[s_front].row_delta,
     };
 }
 

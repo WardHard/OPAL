@@ -1699,6 +1699,37 @@ static void mascot_backdrop(canvas_t *c)
     }
 }
 
+enum {
+    PET_GUIDE_X = 94, PET_GUIDE_Y = 414, PET_GUIDE_W = 272, PET_GUIDE_H = 44,
+    PET_GUIDE_ROW_TOP = 106, PET_GUIDE_ROW_STEP = 102, PET_GUIDE_ROW_HEIGHT = 90,
+};
+
+static const struct {
+    const char *title, *detail;
+    icon_t icon;
+    opal_ui_action_t preview;
+} pet_guide_rows[] = {
+    {"双击", "双击雷姆，获得点赞", ICON_SPARK, OPAL_UI_PREVIEW_THUMB},
+    {"画圈", "顺时针或逆时针，画一整圈", ICON_SCAN, OPAL_UI_PREVIEW_REACH},
+    {"安静待机", "放下手指，雷姆会打哈欠", ICON_CLOCK, OPAL_UI_PREVIEW_YAWN},
+};
+
+static void pet_guide(canvas_t *c, const opal_ui_model_t *m)
+{
+    head(c, m, "互动指南");
+    for (unsigned i = 0; i < sizeof(pet_guide_rows) / sizeof(pet_guide_rows[0]); ++i) {
+        const int y = PET_GUIDE_ROW_TOP + (int)i * PET_GUIDE_ROW_STEP;
+        roundrect(c, 24, y, 412, PET_GUIDE_ROW_HEIGHT, 27, 27, SURFACE);
+        icon_button(c, 44, y + 22, 46, pet_guide_rows[i].icon, BLUE_LOW, BLUE);
+        text(c, 108, y + 17, pet_guide_rows[i].title, 24, WHITE);
+        text(c, 108, y + 52, pet_guide_rows[i].detail, 17, SOFT);
+        line(c, 394, y + 37, 394, y + 53, 2, BLUE);
+        line(c, 394, y + 37, 406, y + 45, 2, BLUE);
+        line(c, 406, y + 45, 394, y + 53, 2, BLUE);
+    }
+    center(c, 230, 422, "点按任一项预览", 17, SOFT);
+}
+
 static void mascot(canvas_t *c, const opal_ui_model_t *m)
 {
     static const char *const feedback[] = {
@@ -1725,7 +1756,9 @@ static void mascot(canvas_t *c, const opal_ui_model_t *m)
     number(c, 395, 39, battery, 18, BLUE);
     number(c, 230, 17, clock, 35, WHITE);
     const unsigned action = m->pet_action < OPAL_PET_ACTION_COUNT ? m->pet_action : OPAL_PET_NONE;
-    center(c, 230, 428, feedback[action], 16, action == OPAL_PET_NONE ? SOFT : BLUE);
+    roundrect(c, PET_GUIDE_X, PET_GUIDE_Y, PET_GUIDE_W, PET_GUIDE_H, 22, 22, SURFACE);
+    center(c, 221, 428, feedback[action], 16, action == OPAL_PET_NONE ? SOFT : BLUE);
+    icon(c, 343, PET_GUIDE_Y + PET_GUIDE_H / 2, ICON_NEXT, SOFT, SURFACE);
 }
 
 static void photo(canvas_t *c, const opal_ui_model_t *m, bool has_frame)
@@ -2036,6 +2069,7 @@ static void paint(canvas_t *c, const opal_ui_model_t *m, const uint8_t *backgrou
     case OPAL_UI_POWER_CONFIRM: power_confirm(c, m); break;
     case OPAL_UI_IMU: imu_dashboard(c, m); break;
     case OPAL_UI_IDLE: mascot(c, m); break;
+    case OPAL_UI_PET_GUIDE: pet_guide(c, m); break;
     case OPAL_UI_PHOTO: photo(c, m, background != NULL); break;
     }
 }
@@ -2138,13 +2172,8 @@ static bool pet_art_row_visible(const opal_pet_hd_view_t *view, unsigned row)
     return false;
 }
 
-static void pet_art_rows(const opal_ui_model_t *m, int *first, int *end)
+static void pet_project_rows(const opal_ui_model_t *m, unsigned a, unsigned b, int *first, int *end)
 {
-    unsigned a = 0, b = OPAL_PET_HD_SIZE;
-    while (a < b && !pet_art_row_visible(&m->pet_hd, a)) ++a;
-    if (a == b) return;
-    while (b > a && !pet_art_row_visible(&m->pet_hd, b - 1U)) --b;
-
     const int width = OPAL_PET_HD_SIZE + clamp(m->pet_scale, -20, 12);
     const int y = 214 - width / 2 + clamp(m->pet_dy, -24, 24);
     const unsigned step = (OPAL_PET_HD_SIZE << 16) / (unsigned)width;
@@ -2154,6 +2183,45 @@ static void pet_art_rows(const opal_ui_model_t *m, int *first, int *end)
     const int bottom = ((b << 16) + step - 1U) / step;
     *first = min(*first, y + top);
     *end = max(*end, y + min(width, bottom));
+}
+
+static void pet_art_rows(const opal_ui_model_t *m, int *first, int *end)
+{
+    unsigned a = 0, b = OPAL_PET_HD_SIZE;
+    while (a < b && !pet_art_row_visible(&m->pet_hd, a)) ++a;
+    if (a == b) return;
+    while (b > a && !pet_art_row_visible(&m->pet_hd, b - 1U)) --b;
+    pet_project_rows(m, a, b, first, end);
+}
+
+static bool pet_plain_keyframe(const opal_ui_model_t *m)
+{
+    return m->pet_pose == m->pet_hd.pose && m->pet_pose != OPAL_PET_HD_CLOSED &&
+           !m->pet_hd.halfway && !m->pet_hair && !m->pet_patch && !m->pet_mouth &&
+           !m->pet_effect && m->pet_action == OPAL_PET_NONE && !pet_uses_continuous(m);
+}
+
+static bool pet_rows_compared_to(const opal_pet_hd_row_delta_t *delta, const opal_pet_hd_view_t *other)
+{
+    return delta->from_pixels == other->pixels && delta->from_pose == other->pose &&
+           delta->first < delta->end && delta->end <= OPAL_PET_HD_SIZE;
+}
+
+static bool pet_gesture_changed_rows(const opal_ui_model_t *m, const opal_ui_model_t *previous,
+                                     int *first, int *end)
+{
+    if (m->pet_hd.atlas != previous->pet_hd.atlas || m->pet_dx != previous->pet_dx ||
+        m->pet_dy != previous->pet_dy || m->pet_scale != previous->pet_scale ||
+        !pet_plain_keyframe(m) || !pet_plain_keyframe(previous)) return false;
+
+    const opal_pet_hd_row_delta_t *delta = &m->pet_hd.row_delta;
+    if (!pet_rows_compared_to(delta, &previous->pet_hd)) {
+        /* An interrupted gesture can replay the same verified pair in reverse. */
+        delta = &previous->pet_hd.row_delta;
+        if (!pet_rows_compared_to(delta, &m->pet_hd)) return false;
+    }
+    pet_project_rows(m, delta->first, delta->end, first, end);
+    return true;
 }
 
 esp_err_t opal_ui_render_pet_region(const opal_ui_model_t *m, const opal_ui_model_t *previous)
@@ -2175,13 +2243,15 @@ esp_err_t opal_ui_render_pet_region(const opal_ui_model_t *m, const opal_ui_mode
         (m->pet_effect && m->pet_action == OPAL_PET_FLICK && (m->pet_dx < 0) != (previous->pet_dx < 0)))
         return render_rows(m, NULL, 38, 404);
 
-    int first = OPAL_PET_HD_SIZE, end = 0;
+    int first = HEIGHT, end = 0;
     if (m->pet_hd.pixels != previous->pet_hd.pixels || m->pet_hd.atlas != previous->pet_hd.atlas ||
         m->pet_hd.pose != previous->pet_hd.pose || m->pet_hd.halfway != previous->pet_hd.halfway ||
         m->pet_hd.gaze_atlas != previous->pet_hd.gaze_atlas || m->pet_dx != previous->pet_dx ||
         m->pet_dy != previous->pet_dy || m->pet_scale != previous->pet_scale) {
-        pet_art_rows(m, &first, &end);
-        pet_art_rows(previous, &first, &end);
+        if (!pet_gesture_changed_rows(m, previous, &first, &end)) {
+            pet_art_rows(m, &first, &end);
+            pet_art_rows(previous, &first, &end);
+        }
         /* A geometry switch still needs a physical frame acknowledgement. */
         if (first >= end) return render_rows(m, NULL, 38, 404);
     } else {
@@ -2294,6 +2364,7 @@ static opal_ui_action_t back_to(opal_ui_model_t *m)
     case OPAL_UI_APPS_TOOLS:
     case OPAL_UI_APPS_MORE: return nav(m, OPAL_UI_IDLE);
     case OPAL_UI_IDLE: return OPAL_UI_NONE;
+    case OPAL_UI_PET_GUIDE: return nav(m, OPAL_UI_IDLE);
     case OPAL_UI_STOPWATCH:
     case OPAL_UI_COUNTER:
     case OPAL_UI_FOCUS:
@@ -2870,6 +2941,13 @@ opal_ui_action_t opal_ui_touch(opal_ui_model_t *m, uint16_t x, uint16_t y)
             m->status_back = OPAL_UI_IDLE;
             return nav(m, OPAL_UI_STATUS);
         }
+        if (hit(p, PET_GUIDE_X, PET_GUIDE_Y, PET_GUIDE_W, PET_GUIDE_H))
+            return nav(m, OPAL_UI_PET_GUIDE);
+        break;
+    case OPAL_UI_PET_GUIDE:
+        for (unsigned i = 0; i < sizeof(pet_guide_rows) / sizeof(pet_guide_rows[0]); ++i)
+            if (hit(p, 24, PET_GUIDE_ROW_TOP + (int)i * PET_GUIDE_ROW_STEP, 412, PET_GUIDE_ROW_HEIGHT))
+                return pet_guide_rows[i].preview;
         break;
     case OPAL_UI_APPS:
     case OPAL_UI_APPS_TOOLS:

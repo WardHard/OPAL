@@ -2445,6 +2445,16 @@ static esp_err_t action(opal_ui_action_t command)
     case OPAL_UI_MASCOT:
         s_ui.page = OPAL_UI_IDLE;
         break;
+    case OPAL_UI_PREVIEW_THUMB:
+    case OPAL_UI_PREVIEW_REACH:
+    case OPAL_UI_PREVIEW_YAWN: {
+        static const uint8_t poses[] = {OPAL_PET_HD_THUMB_LIFT, OPAL_PET_HD_REACH_LIFT, OPAL_PET_HD_YAWN_LIFT};
+        static const uint16_t holds[] = {276, 210, 370};
+        const unsigned item = command - OPAL_UI_PREVIEW_THUMB;
+        s_ui.page = OPAL_UI_IDLE;
+        if (!arm_begin(poses[item], holds[item], esp_timer_get_time())) s_ui.page = OPAL_UI_PET_GUIDE;
+        break;
+    }
     case OPAL_UI_REPLAY:
         /* Leaving external clocks/buses running during a blocking clip is unsafe
          * for hot-plug handling. Inputs are released before entering the player. */
