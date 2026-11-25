@@ -217,6 +217,12 @@ static struct {
     opal_pet_action_t action;
 } s_touch_demo;
 static struct {
+    int64_t ready_us, started_us;
+    uint16_t cels, x, y;
+    uint8_t action, passed, gesture, region, selected;
+    bool down, neutral, live_seen, live_neutral;
+} s_motion_demo;
+static struct {
     int64_t first_us, last_us;
     uint32_t frames, draw_us, longest_us, errors;
     opal_pet_action_t action;
@@ -929,14 +935,15 @@ static void pet_play(opal_pet_action_t action, int64_t now, bool count_visit,
 {
     pet_render_report();
     bool arm_started = false;
+    const bool motion_test = s_motion_demo.started_us != 0;
     const bool circle_test = s_touch_demo.started_us && s_touch_demo.event >= TOUCH_DEMO_CIRCLE_CW &&
                              action == OPAL_PET_CIRCLE;
-    if (count_visit || circle_test) {
+    if (count_visit || circle_test || motion_test) {
         s_live_clock.last_action = action;
         s_live_clock.last_contact = now;
         if (action == OPAL_PET_DOUBLE_TAP) arm_started = arm_begin(OPAL_PET_HD_THUMB_LIFT, 276, now);
         else if (action == OPAL_PET_CIRCLE) arm_started = arm_begin(OPAL_PET_HD_REACH_LIFT, 210, now);
-        else if (count_visit && interaction != OPAL_INTERACTION_NONE)
+        else if ((count_visit || motion_test) && interaction != OPAL_INTERACTION_NONE)
             arm_started = pet_interaction_begin(interaction, now);
     }
     if (arm_started) {
@@ -1321,6 +1328,8 @@ static bool coin_start(const opal_ui_contact_t *tap, int64_t held_us, int64_t no
     return true;
 }
 
+#include "opal_motion_diag.inc"
+
 static bool launcher_nav(opal_ui_model_t *view, uint16_t x, uint16_t y, opal_ui_page_t dest)
 {
     return opal_ui_touch(view, x, y) == OPAL_UI_NAV && view->page == dest;
@@ -1420,6 +1429,7 @@ static bool diag_poll(int64_t now, bool interrupt_demo, bool touch_only)
         s_diag_art_start = 0;
         changed = touch_only ? arm_release_for_touch(now) : arm_cancel("interrupted by key");
         changed |= diag_touch_cancel(now);
+        diag_motion_cancel();
     }
     uint8_t input[32];
     const unsigned received = usb_serial_jtag_ll_read_rxfifo(input, sizeof(input));
@@ -1441,13 +1451,15 @@ static bool diag_poll(int64_t now, bool interrupt_demo, bool touch_only)
             if (arm) {
                 const uint16_t peak = arm == OPAL_PET_HD_YAWN_LIFT ? YAWN_PREVIEW_MS :
                                       arm == OPAL_PET_HD_THUMB_LIFT ? 276 : 210;
-                if (!interrupt_demo && arm_begin(arm, peak, now)) {
+                if (!interrupt_demo && !s_motion_demo.ready_us && arm_begin(arm, peak, now)) {
                     changed |= diag_touch_cancel(now);
                     s_diag_art_start = s_diag_follow_start = s_pet_demo_next = 0;
                     changed = true;
                 } else {
                     ESP_LOGW(TAG, "arm clip: %s unavailable", arm_name(arm));
                 }
+            } else if (!strcmp(s_diag_line, "opal motion-demo")) {
+                changed |= diag_motion_start(now, interrupt_demo);
             } else if (!strcmp(s_diag_line, "opal status")) diag_status();
             else if (!strcmp(s_diag_line, "opal hw-test")) diag_hardware();
             else if (!strcmp(s_diag_line, "opal mini-test")) launcher_diagnostic();
@@ -1505,6 +1517,7 @@ static bool diag_poll(int64_t now, bool interrupt_demo, bool touch_only)
             if (touch || standard || repeat || follow_demo || art_demo || photo || pet || home) {
                 changed |= diag_touch_cancel(now);
                 changed |= arm_cancel("interrupted by serial command");
+                diag_motion_cancel();
             }
             if (touch && !interrupt_demo && !s_ui.power_enabled_mask) {
                 s_ui.page = OPAL_UI_IDLE;
@@ -2339,7 +2352,7 @@ static bool update_view(int64_t now, const opal_board_input_t *input)
     const bool continuous = live_tick(now, input);
     const bool ambient = continuous && !s_pet.action && !s_follow_contact &&
                          !s_diag_follow_start && !s_diag_art_start && !s_pet_demo_next;
-    if (ambient && !s_arm.first_pose && !s_touch_demo.next_us) arm_idle_propose(now);
+    if (ambient && !s_arm.first_pose && !s_touch_demo.next_us && !s_motion_demo.ready_us) arm_idle_propose(now);
     const unsigned arm_pose = arm_requested_pose(now);
     const bool arm_playing = s_arm.first_pose != 0;
     const bool idle = ambient && !arm_playing;
@@ -2458,7 +2471,8 @@ static bool update_view(int64_t now, const opal_board_input_t *input)
     s_ui.pet_scale = pet.scale;
     if (pet.action == OPAL_PET_NONE) pet_render_report();
     const unsigned idle_energy = idle ? abs(s_live.head_x) + abs(s_live.head_y) + abs(s_live.hair_velocity) / 2 : 0;
-    update_heartbeat((uint8_t)live_limit(idle_energy > pet.activity ? idle_energy : pet.activity, 0, 127));
+    if (!s_motion_demo.ready_us)
+        update_heartbeat((uint8_t)live_limit(idle_energy > pet.activity ? idle_energy : pet.activity, 0, 127));
     return dirty;
 }
 
@@ -2755,6 +2769,7 @@ void opal_app_run(void)
             contact.active = false;
         }
         const bool pet_visible = !s_screen_off && s_ui.page == OPAL_UI_IDLE;
+        const bool motion_demo = diag_motion_input(now, pet_visible, &input);
         const bool demo = diag_touch_input(now, pet_visible, &input);
         if (input.touch_down || input.touch_pressed ||
             input.user_key != OPAL_KEY_NONE || input.power_key != OPAL_KEY_NONE)
@@ -2780,7 +2795,12 @@ void opal_app_run(void)
                     interaction = opal_pet_interaction_select(gesture, previous_region,
                         previous.last_x - previous.first_x, previous.last_y - previous.first_y, previous.path);
                 }
-                pet_play(gesture, now, !demo, interaction);
+                if (motion_demo) {
+                    s_motion_demo.gesture = gesture;
+                    s_motion_demo.region = previous_region;
+                    s_motion_demo.selected = interaction;
+                }
+                pet_play(gesture, now, !demo && !motion_demo, interaction);
                 dirty = true;
             }
         } else s_interaction_region = OPAL_REGION_NONE;
@@ -2853,6 +2873,7 @@ void opal_app_run(void)
                     pet_presented(done);
                     if (!s_arm.first_pose && !s_diag_art_start && !s_diag_follow_start)
                         pet_lids_presented(done);
+                    if (motion_demo) diag_motion_presented(done);
                     if (s_ambient_brow_selected) {
                         s_live_perf.ambient_brow_frames += transferred;
                         if (s_lcd_pet.pet_motion.brow_mix > s_live_perf.ambient_brow_peak)

@@ -48,10 +48,13 @@
 - `opal pet-demo` 依次驱动六种模型动作并打印片段呈现帧率。
 - `opal pet-repeat` 连续触发同一双击条件六次，检查动作重放。
 - `opal touch-demo` 通过实际触摸处理路径回放五处点按或长按及四向快慢滑动。输出使用面板实际传输计数，不增加陪伴记录。
+- `opal motion-demo` 依次回放十四种位置触摸和手势。记录动作帧是否实际送屏，以及中立姿势是否确认，诊断不增加陪伴记录。
 - `opal follow-demo` 依次测试左右和上下滑，再检查眨眼、半眯眼和抿嘴笑。
 - `opal art-demo` 逐一预览扩展姿势和局部表情。
 - `opal photo` 打开 3D 照片。
 - `opal home` 回到主页。
+
+用 `python tools/check_motion_demo.py <串口日志>` 核对十四项互动的完整送显记录。
 
 ## 早期模型训练记录
 
