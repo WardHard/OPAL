@@ -1,0 +1,2 @@
+# Target-specific defaults; common choices are in sdkconfig.defaults.
+CONFIG_IDF_TARGET="esp32s3"

@@ -1,0 +1,118 @@
+{
+  "status": "passed",
+  "standard": {
+    "input": "assets/mascot/lottie/rem_idle.json",
+    "animation_sha256": "34b56d158d10f727820977433d376e6dca20c8d51e401bef4f6aabf378ea6893",
+    "renderer": "lottie-web SVG",
+    "playerVersion": "5.13.0",
+    "frames_rendered": 120,
+    "unique_frame_pngs": 117,
+    "paths": 38,
+    "images": 0,
+    "source_shape_paths": 360,
+    "source_vertices": 8420,
+    "source_layers": 5,
+    "console_errors": [],
+    "blink_roi_xyxy": [
+      220,
+      285,
+      300,
+      380
+    ],
+    "dark_pixel_threshold": "max(R,G,B) < 90",
+    "dark_pixels_by_frame": {
+      "0": 2916,
+      "43": 2913,
+      "45": 155,
+      "46": 160,
+      "49": 2905,
+      "119": 2916
+    },
+    "closed_eye_dark_reduction_percent": 94.51,
+    "loop_keyframe_endpoints": [
+      {
+        "property": "/layers/0/ks/s",
+        "first_frame": 0,
+        "end_frame": 120,
+        "endpoint_equal": true
+      },
+      {
+        "property": "/layers/3/ks/r",
+        "first_frame": 0,
+        "end_frame": 120,
+        "endpoint_equal": true
+      },
+      {
+        "property": "/layers/3/ks/p",
+        "first_frame": 0,
+        "end_frame": 120,
+        "endpoint_equal": true
+      },
+      {
+        "property": "/layers/3/ks/s",
+        "first_frame": 0,
+        "end_frame": 120,
+        "endpoint_equal": true
+      }
+    ],
+    "last_to_first_rgb_mean_difference": 0.054611
+  },
+  "lite": {
+    "input": "assets/mascot/lottie/rem_idle_lite.json",
+    "animation_sha256": "aeea2aa67782c549c101b6c78284734684c897ce3dcd23ab8d655a529d455800",
+    "renderer": "lottie-web SVG",
+    "playerVersion": "5.13.0",
+    "frames_rendered": 120,
+    "unique_frame_pngs": 117,
+    "paths": 24,
+    "images": 0,
+    "source_shape_paths": 215,
+    "source_vertices": 2413,
+    "source_layers": 5,
+    "console_errors": [],
+    "blink_roi_xyxy": [
+      220,
+      285,
+      300,
+      380
+    ],
+    "dark_pixel_threshold": "max(R,G,B) < 90",
+    "dark_pixels_by_frame": {
+      "0": 2964,
+      "43": 2966,
+      "45": 211,
+      "46": 217,
+      "49": 2959,
+      "119": 2964
+    },
+    "closed_eye_dark_reduction_percent": 92.68,
+    "loop_keyframe_endpoints": [
+      {
+        "property": "/layers/0/ks/s",
+        "first_frame": 0,
+        "end_frame": 120,
+        "endpoint_equal": true
+      },
+      {
+        "property": "/layers/3/ks/r",
+        "first_frame": 0,
+        "end_frame": 120,
+        "endpoint_equal": true
+      },
+      {
+        "property": "/layers/3/ks/p",
+        "first_frame": 0,
+        "end_frame": 120,
+        "endpoint_equal": true
+      },
+      {
+        "property": "/layers/3/ks/s",
+        "first_frame": 0,
+        "end_frame": 120,
+        "endpoint_equal": true
+      }
+    ],
+    "last_to_first_rgb_mean_difference": 0.070632
+  },
+  "limitation": "Desktop lottie-web rendering and authored keyframe checks; ESP32/ThorVG acceptance and performance unverified."
+}

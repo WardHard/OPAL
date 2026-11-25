@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>OPAL · 雷姆待机动画</title>
+  <link rel="icon" href="data:,">
+  <style>
+    :root{color-scheme:dark;--ink:#e7edf6;--dim:#8b96a9;--line:#28303e;--blue:#acd1ff}
+    *{box-sizing:border-box}body{margin:0;background:#101216;color:var(--ink);font:15px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+    main{max-width:1050px;margin:0 auto;padding:52px 30px 30px}header{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--line);padding-bottom:20px;margin-bottom:42px}
+    .brand{font-size:16px;letter-spacing:.24em;color:var(--blue)}.edition{color:var(--dim);font-size:12px;letter-spacing:.08em}
+    .layout{display:grid;grid-template-columns:minmax(0,460px) minmax(250px,1fr);gap:64px;align-items:center}
+    .screen{aspect-ratio:1;background:#000;border-radius:22px;overflow:hidden;outline:1px solid #303642;box-shadow:0 20px 60px #0005}
+    #stage,#stage svg{width:100%;height:100%;display:block}.caption{display:flex;justify-content:space-between;margin-top:16px;color:var(--dim);font-size:12px}
+    h1{font-size:30px;font-weight:500;letter-spacing:.04em;margin:0 0 14px}.intro{color:#adb9ca;margin:0 0 28px;max-width:330px}
+    .variants{display:flex;padding:4px;background:#191e26;border:1px solid var(--line);border-radius:11px;margin:0 0 24px;gap:4px}
+    button,a,select{font:inherit}button{cursor:pointer;color:var(--ink);background:#1b222c;border:1px solid #303a49;border-radius:9px;padding:10px 18px;transition:background .16s}
+    button:hover{background:#283345}button:focus-visible,a:focus-visible,input:focus-visible{outline:2px solid var(--blue);outline-offset:4px}
+    .variants button{flex:1;background:transparent;border-color:transparent;padding:8px 12px;color:var(--dim)}.variants button[aria-pressed=true]{background:#2c394d;color:#d7e9ff}
+    .transport{display:flex;gap:10px}.primary{background:#b8d6ff;border-color:#b8d6ff;color:#13233b;min-width:112px}.primary:hover{background:#d3e6ff}
+    .timeline{margin:25px 0 18px}input[type=range]{width:100%;accent-color:var(--blue);cursor:pointer}.time{display:flex;justify-content:space-between;color:var(--dim);font:12px/1.5 "Segoe UI",sans-serif;margin-top:5px;font-variant-numeric:tabular-nums}
+    .secondary{display:flex;align-items:center;gap:18px}.secondary button{padding:7px 12px;font-size:13px;color:#b9c6d9}.download{color:var(--blue);text-decoration:none;font-size:13px}.download:hover{text-decoration:underline}
+    .note{font-size:12px;color:var(--dim);margin-top:30px;border-top:1px solid var(--line);padding-top:18px}.status{color:#f7bbbc}
+    footer{margin-top:54px;color:#626f82;font-size:12px}a{color:var(--blue)}
+    @media(max-width:760px){main{padding:25px 20px}.layout{grid-template-columns:1fr;gap:30px;max-width:460px;margin:auto}header{margin-bottom:28px}.edition{font-size:10px}.screen{border-radius:16px}h1{font-size:25px}.intro{max-width:none}.note{margin-top:23px}footer{margin-top:35px}}
+  </style>
+</head>
+<body>
+<main>
+  <header><div class="brand">OPAL</div><div class="edition">CHARACTER MOTION / 01</div></header>
+  <div class="layout">
+    <div><div class="screen"><div id="stage" aria-label="雷姆呼吸、轻摆和眨眼动画"></div></div><div class="caption"><span>原画素材 · 雷姆</span><span>460 × 460</span></div></div>
+    <section>
+      <h1>小憩一下。</h1><p class="intro">轻轻呼吸，偶尔眨眼。<br>一段可以无缝循环的看板娘待机动画。</p>
+      <div class="variants" aria-label="动画版本"><button type="button" data-variant="standard" aria-pressed="true">标准版</button><button type="button" data-variant="lite" aria-pressed="false">精简版</button></div>
+      <div class="transport"><button type="button" id="play" class="primary">暂停</button><button type="button" id="restart">重新播放</button></div>
+      <div class="timeline"><label for="seek" style="color:var(--dim);font-size:12px">动作时间轴</label><input id="seek" type="range" min="0" max="119" step="1" value="0"><div class="time"><span id="time">0.0 s</span><span>4.0 s · 循环</span></div></div>
+      <div class="secondary"><button type="button" id="blink">查看眨眼</button><a id="download" class="download" href="rem_idle.json" download>下载 Lottie JSON ↗</a></div>
+      <p class="note" id="note">标准版保留更多颜色与轮廓；精简版使用更少的路径顶点。两版均为矢量动画，无外部图片依赖。</p>
+      <p class="status" id="error" role="status" hidden></p>
+    </section>
+  </div>
+  <footer>本地离线预览 · 原始插画未覆盖 · <a href="README.md">素材说明</a></footer>
+</main>
+<script src="vendor/lottie_light.min.js"></script>
+<script src="preview_data.js"></script>
+<script>
+(() => {
+  const stage=document.querySelector('#stage'),seek=document.querySelector('#seek'),play=document.querySelector('#play');
+  let animation,playing=!matchMedia('(prefers-reduced-motion: reduce)').matches,variant='standard';
+  const fail=message=>{const e=document.querySelector('#error');e.hidden=false;e.textContent=message;};
+  if(!window.lottie||!window.OPAL_LOTTIE){fail('素材尚未完整载入，请保留同目录的 vendor 和 preview_data.js。');return;}
+  function setPlaying(value){playing=value;if(animation){value?animation.play():animation.pause();}play.textContent=value?'暂停':'播放';}
+  function load(name){
+    variant=name;if(animation)animation.destroy();
+    animation=lottie.loadAnimation({container:stage,renderer:'svg',loop:true,autoplay:playing,animationData:JSON.parse(JSON.stringify(OPAL_LOTTIE[name])),rendererSettings:{progressiveLoad:false}});
+    animation.setSubframe(false);window.remAnimation=animation;
+    animation.addEventListener('enterFrame',()=>{const frame=Math.max(0,Math.min(119,Math.floor(animation.currentFrame)));seek.value=frame;document.querySelector('#time').textContent=(frame/30).toFixed(1)+' s';});
+    animation.addEventListener('error',()=>fail('动画载入失败，请查看素材说明。'));
+    document.querySelectorAll('[data-variant]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.variant===name)));
+    document.querySelector('#download').href=name==='lite'?'rem_idle_lite.json':'rem_idle.json';
+    seek.value=0;document.querySelector('#time').textContent='0.0 s';play.textContent=playing?'暂停':'播放';
+  }
+  play.addEventListener('click',()=>setPlaying(!playing));
+  document.querySelector('#restart').addEventListener('click',()=>{animation.goToAndPlay(0,true);playing=true;play.textContent='暂停';});
+  document.querySelector('#blink').addEventListener('click',()=>{setPlaying(false);animation.goToAndStop(45,true);});
+  seek.addEventListener('input',()=>{setPlaying(false);animation.goToAndStop(Number(seek.value),true);});
+  document.querySelectorAll('[data-variant]').forEach(b=>b.addEventListener('click',()=>load(b.dataset.variant)));
+  load(variant);
+})();
+</script>
+</body>
+</html>

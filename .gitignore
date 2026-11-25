@@ -1,0 +1,9 @@
+/build/
+/build-*/
+/build_logs/
+__pycache__/
+*.pyc
+sdkconfig.old
+/main/assets/boot_contact.jpg
+/main/assets/boot_entrance.png
+/main/assets/boot_entrance_contact.jpg

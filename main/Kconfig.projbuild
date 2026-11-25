@@ -1,0 +1,46 @@
+menu "Opal animation display"
+    choice OPAL_LCD_QSPI_SPEED
+        prompt "LCD QSPI clock"
+        default OPAL_LCD_QSPI_80M
+        config OPAL_LCD_QSPI_80M
+            bool "80 MHz (high speed; verify on the actual panel)"
+        config OPAL_LCD_QSPI_40M
+            bool "40 MHz (baseline)"
+    endchoice
+
+    config OPAL_LCD_QSPI_MHZ
+        int
+        default 80 if OPAL_LCD_QSPI_80M
+        default 40
+
+    config OPAL_VERIFY_EVERY_STRIP
+        bool "Verify CRC of every stripe during playback (diagnostic, slower)"
+        default n
+        help
+            Startup always checks every stripe. Normal playback samples one
+            stripe per frame and checks CRC on any decoder failure.
+
+    config OPAL_HARDWARE_TAIL_FADE
+        bool "Use panel-wide brightness for the animation's final fade"
+        default y
+        help
+            Hold the last bright image and fade the whole OLED at VBlank.
+            This avoids spatial brightness bands from rewriting faded pixels.
+            The first faded frame below is calibrated for this Rem clip.
+
+    config OPAL_FADE_FIRST_FRAME
+        int "First faded frame (zero based)"
+        depends on OPAL_HARDWARE_TAIL_FADE
+        range 1 599
+        default 53
+endmenu
+
+menu "Opal debug probe"
+    config OPAL_DAP_PROBE
+        bool "Experimental opt-in UART1 SWD probe"
+        default n
+        help
+            Allow the local USB Serial/JTAG console to arm a separate
+            UART1 SWD probe. The four expansion pads remain available to
+            the normal tools until the console explicitly arms the probe.
+endmenu

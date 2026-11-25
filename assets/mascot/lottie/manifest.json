@@ -1,0 +1,41 @@
+{
+  "source": "lemu.png",
+  "source_sha256": "45d2933fff4a4b427e30be5f54d1fdac76224948ceb8d3f84ce73d8c29b89c6b",
+  "width": 460,
+  "height": 460,
+  "fps": 30,
+  "duration_seconds": 4.0,
+  "blink_frame_range": [
+    43,
+    49
+  ],
+  "eye_anchor": [
+    260.826,
+    332.775,
+    0
+  ],
+  "background": "opaque black",
+  "source_preserved": true,
+  "variants": {
+    "rem_idle.json": {
+      "palette_colors": 24,
+      "paths": 360,
+      "vertices": 8420,
+      "layers": 5,
+      "embedded_images": 0,
+      "expressions": 0,
+      "bytes": 388645,
+      "sha256": "34b56d158d10f727820977433d376e6dca20c8d51e401bef4f6aabf378ea6893"
+    },
+    "rem_idle_lite.json": {
+      "palette_colors": 12,
+      "paths": 215,
+      "vertices": 2413,
+      "layers": 5,
+      "embedded_images": 0,
+      "expressions": 0,
+      "bytes": 122248,
+      "sha256": "aeea2aa67782c549c101b6c78284734684c897ce3dcd23ab8d655a529d455800"
+    }
+  }
+}
