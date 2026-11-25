@@ -1,4 +1,5 @@
 #include "opal_ui.h"
+#include "opal_pet_interactions.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -1702,6 +1703,9 @@ static void mascot_backdrop(canvas_t *c)
 enum {
     PET_GUIDE_X = 94, PET_GUIDE_Y = 414, PET_GUIDE_W = 272, PET_GUIDE_H = 44,
     PET_GUIDE_ROW_TOP = 106, PET_GUIDE_ROW_STEP = 102, PET_GUIDE_ROW_HEIGHT = 90,
+    PET_CATALOG_TOP = 124, PET_CATALOG_STEP = 62, PET_CATALOG_HEIGHT = 54,
+    PET_CATALOG_TAB_Y = 73, PET_CATALOG_TAB_STEP = 104, PET_CATALOG_TAB_W = 100,
+    PET_CATALOG_TAB_H = 40, PET_CATALOG_GROUPS = 4,
 };
 
 static const struct {
@@ -1714,8 +1718,77 @@ static const struct {
     {"安静待机", "放下手指，雷姆会打哈欠", ICON_CLOCK, OPAL_UI_PREVIEW_YAWN},
 };
 
+static const uint8_t pet_catalog_groups[PET_CATALOG_GROUPS][5] = {
+    {OPAL_INTERACTION_EYE_AVOID, OPAL_INTERACTION_LEFT_SHY, OPAL_INTERACTION_RIGHT_PUFF, OPAL_INTERACTION_NOD},
+    {OPAL_INTERACTION_CROWN_SMILE, OPAL_INTERACTION_TILT, OPAL_INTERACTION_RIBBON_LOOK, OPAL_INTERACTION_WAVE},
+    {OPAL_INTERACTION_HEART, OPAL_INTERACTION_FIST, OPAL_INTERACTION_POINT, OPAL_INTERACTION_CLAP},
+    {OPAL_INTERACTION_UP, OPAL_INTERACTION_DOWN, OPAL_INTERACTION_THUMB, OPAL_INTERACTION_REACH, OPAL_INTERACTION_YAWN},
+};
+
+static const ui_row_t pet_catalog_entries[OPAL_INTERACTION_COUNT] = {
+    [OPAL_INTERACTION_EYE_AVOID] = {"眨眼躲开", "轻点露出的眼睛", ICON_PHOTO},
+    [OPAL_INTERACTION_LEFT_SHY] = {"害羞一笑", "轻点画面左侧脸颊", ICON_SPARK},
+    [OPAL_INTERACTION_RIGHT_PUFF] = {"鼓起脸颊", "轻点画面右侧脸颊", ICON_SPARK},
+    [OPAL_INTERACTION_NOD] = {"点点头", "轻点下巴", ICON_MOTION},
+    [OPAL_INTERACTION_CROWN_SMILE] = {"摸头笑", "轻点头顶", ICON_SPARK},
+    [OPAL_INTERACTION_TILT] = {"歪歪头", "轻点画面左侧头发", ICON_MOTION},
+    [OPAL_INTERACTION_RIBBON_LOOK] = {"看向发带", "轻点粉色发带", ICON_SCAN},
+    [OPAL_INTERACTION_WAVE] = {"挥挥手", "轻点画面右侧肩膀", ICON_WAVE},
+    [OPAL_INTERACTION_HEART] = {"比个心", "按住下巴", ICON_SPARK},
+    [OPAL_INTERACTION_FIST] = {"握拳打气", "按住画面右侧肩膀", ICON_BOLT},
+    [OPAL_INTERACTION_POINT] = {"指一指", "按住粉色发带", ICON_NEXT},
+    [OPAL_INTERACTION_CLAP] = {"开心拍手", "按住头顶", ICON_COUNT},
+    [OPAL_INTERACTION_UP] = {"向上看", "在脸前向上划", ICON_MOTION},
+    [OPAL_INTERACTION_DOWN] = {"向下看", "在脸前向下划", ICON_MOTION},
+    [OPAL_INTERACTION_THUMB] = {"点赞", "在雷姆身上快速点两下", ICON_SPARK},
+    [OPAL_INTERACTION_REACH] = {"伸出手", "顺时针或逆时针画一整圈", ICON_SCAN},
+    [OPAL_INTERACTION_YAWN] = {"打哈欠", "松开手指，安静待一会儿", ICON_CLOCK},
+};
+
+static bool pet_has_catalog(const opal_ui_model_t *m)
+{
+    const uint32_t added = (1U << (OPAL_INTERACTION_DOWN + 1U)) - 2U;
+    return (m->pet_preview_mask & added) != 0;
+}
+
+static void pet_catalog(canvas_t *c, const opal_ui_model_t *m)
+{
+    static const char *const tabs[PET_CATALOG_GROUPS] = {"脸部", "周围", "按住", "手势"};
+    const unsigned selected = m->pet_guide_tab < PET_CATALOG_GROUPS ? m->pet_guide_tab : 0;
+    icon_button(c, 24, 19, 50, ICON_BACK, SURFACE, WHITE);
+    center(c, 230, 30, "互动指南", 29, WHITE);
+    for (unsigned i = 0; i < PET_CATALOG_GROUPS; ++i) {
+        const int x = 24 + (int)i * PET_CATALOG_TAB_STEP;
+        const uint16_t bg = selected == i ? BLUE : SURFACE;
+        const uint16_t fg = selected == i ? BLUE_TEXT : SOFT;
+        roundrect(c, x, PET_CATALOG_TAB_Y, PET_CATALOG_TAB_W, PET_CATALOG_TAB_H, 18, 18, bg);
+        center(c, x + PET_CATALOG_TAB_W / 2, PET_CATALOG_TAB_Y + 11, tabs[i], 18, fg);
+    }
+    const uint8_t *group = pet_catalog_groups[selected];
+    for (unsigned i = 0; i < sizeof(pet_catalog_groups[0]) && group[i]; ++i) {
+        const unsigned action = group[i];
+        const int y = PET_CATALOG_TOP + (int)i * PET_CATALOG_STEP;
+        const ui_row_t row = pet_catalog_entries[action];
+        const bool enabled = (m->pet_preview_mask & (1U << action)) != 0;
+        roundrect(c, 24, y, 412, PET_CATALOG_HEIGHT, 19, 19, SURFACE);
+        icon_button(c, 39, y + 9, 36, row.glyph, BLUE_LOW, enabled ? BLUE : MUTED);
+        text(c, 91, y + 6, row.title, 19, enabled ? WHITE : MUTED);
+        text(c, 91, y + 30, row.sub, 14, enabled ? SOFT : MUTED);
+        if (enabled) {
+            line(c, 396, y + 20, 396, y + 34, 2, BLUE);
+            line(c, 396, y + 20, 407, y + 27, 2, BLUE);
+            line(c, 407, y + 27, 396, y + 34, 2, BLUE);
+        }
+    }
+    center(c, 230, 437, "点按任一项预览", 15, SOFT);
+}
+
 static void pet_guide(canvas_t *c, const opal_ui_model_t *m)
 {
+    if (pet_has_catalog(m)) {
+        pet_catalog(c, m);
+        return;
+    }
     head(c, m, "互动指南");
     for (unsigned i = 0; i < sizeof(pet_guide_rows) / sizeof(pet_guide_rows[0]); ++i) {
         const int y = PET_GUIDE_ROW_TOP + (int)i * PET_GUIDE_ROW_STEP;
@@ -2599,6 +2672,8 @@ opal_ui_action_t opal_ui_touch(opal_ui_model_t *m, uint16_t x, uint16_t y)
         if (hit(p, 24, 24, 50, 50)) return nav(m, OPAL_UI_APPS);
     } else if (m->page == OPAL_UI_PHOTO) {
         if (hit(p, 24, 22, 50, 50)) return back_to(m);
+    } else if (m->page == OPAL_UI_PET_GUIDE && pet_has_catalog(m)) {
+        if (hit(p, 24, 19, 50, 50)) return back_to(m);
     } else if (m->page != OPAL_UI_HOME && hit(p, 24, 41, 50, 50)) return back_to(m);
 
     switch (m->page) {
@@ -2945,6 +3020,27 @@ opal_ui_action_t opal_ui_touch(opal_ui_model_t *m, uint16_t x, uint16_t y)
             return nav(m, OPAL_UI_PET_GUIDE);
         break;
     case OPAL_UI_PET_GUIDE:
+        if (pet_has_catalog(m)) {
+            for (unsigned i = 0; i < PET_CATALOG_GROUPS; ++i)
+                if (hit(p, 24 + (int)i * PET_CATALOG_TAB_STEP, PET_CATALOG_TAB_Y,
+                        PET_CATALOG_TAB_W, PET_CATALOG_TAB_H)) {
+                    if (m->pet_guide_tab == i) return OPAL_UI_NONE;
+                    m->pet_guide_tab = i;
+                    return OPAL_UI_NAV;
+                }
+            const uint8_t *group = pet_catalog_groups[m->pet_guide_tab < PET_CATALOG_GROUPS ? m->pet_guide_tab : 0];
+            for (unsigned i = 0; i < sizeof(pet_catalog_groups[0]) && group[i]; ++i)
+                if (hit(p, 24, PET_CATALOG_TOP + (int)i * PET_CATALOG_STEP, 412, PET_CATALOG_HEIGHT) &&
+                    (m->pet_preview_mask & (1U << group[i]))) {
+                    const unsigned chosen = group[i];
+                    if (chosen == OPAL_INTERACTION_THUMB) return OPAL_UI_PREVIEW_THUMB;
+                    if (chosen == OPAL_INTERACTION_REACH) return OPAL_UI_PREVIEW_REACH;
+                    if (chosen == OPAL_INTERACTION_YAWN) return OPAL_UI_PREVIEW_YAWN;
+                    m->pet_preview_action = chosen;
+                    return OPAL_UI_PREVIEW_INTERACTION;
+                }
+            return OPAL_UI_NONE;
+        }
         for (unsigned i = 0; i < sizeof(pet_guide_rows) / sizeof(pet_guide_rows[0]); ++i)
             if (hit(p, 24, PET_GUIDE_ROW_TOP + (int)i * PET_GUIDE_ROW_STEP, 412, PET_GUIDE_ROW_HEIGHT))
                 return pet_guide_rows[i].preview;

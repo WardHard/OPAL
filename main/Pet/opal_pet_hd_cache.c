@@ -1,4 +1,5 @@
 #include "opal_pet_hd_cache.h"
+#include "opal_pet_action_frames.h"
 #include "sdkconfig.h"
 
 #include "esp_app_format.h"
@@ -13,14 +14,15 @@
 #include <string.h>
 
 enum {
-    STACK_BYTES = 4096, NO_KEY = 255, HALF_KEY = 64, LEGACY_SLOT_BYTES = 0x50000,
-    STOCK_OTA_BYTES = 0x800000, STOCK_ART_OFFSET = 0x0A0000, STOCK_ART_BYTES = 0x200000,
+    STACK_BYTES = 4096, NO_KEY = UINT16_MAX, HALF_KEY = 256, LEGACY_SLOT_BYTES = 0x50000,
+    STOCK_OTA_BYTES = 0x800000, STOCK_ART_OFFSET = 0x0A0000, STOCK_ART_BYTES = OPAL_PET_HD_ASSET_LIMIT,
     PREVIOUS_ART_OFFSET = 0x5A0000, PREVIOUS_ART_BYTES = 0x155000,
     FALLBACK_SLOTS = 2, RESIDENT_SLOTS = 6, HALFWAY_SLOTS = 10, PREFETCH_SLOTS = 11,
     NO_SLOT = PREFETCH_SLOTS,
     RESIDENT_HEADROOM_BYTES = 64 * 1024, WARM_DWELL_US = 60000,
     HALFWAY_DWELL_US = 26000, INTERMEDIATE_TIMEOUT_US = 180000,
     MAIN_ASSET_BYTES = 2094694, HALFWAY_ASSET_BYTES = 279664,
+    POSE_WORDS = (OPAL_PET_HD_MAX_POSES + 63U) / 64U,
 };
 
 typedef struct {
@@ -53,7 +55,7 @@ static StaticQueue_t s_request_queue, s_result_queue;
 static uint8_t s_request_storage[sizeof(decode_request_t)] __attribute__((aligned(4)));
 static uint8_t s_result_storage[sizeof(decode_result_t)] __attribute__((aligned(4)));
 static QueueHandle_t s_requests, s_results;
-static bool s_ready, s_visible, s_memory_failed;
+static bool s_ready, s_visible, s_memory_failed, s_interactions_ready;
 /* Only the UI owner accesses slot metadata. Until the one outstanding result
  * arrives, core 0 owns its destination and can read the immutable source slot.
  * No new decode or buffer close can recycle either slot during that interval. */
@@ -63,9 +65,9 @@ static unsigned s_slot_count, s_front = NO_SLOT, s_pending = NO_SLOT, s_last_pos
 static unsigned s_presented = NO_KEY, s_intermediate = NO_KEY;
 static uint32_t s_sequence;
 static int64_t s_warm_after_us, s_selected_us, s_presented_us, s_intermediate_us;
-static uint64_t s_invalid_poses[2], s_reported_poses[2];
+static uint64_t s_invalid_poses[2][POSE_WORDS], s_reported_poses[2][POSE_WORDS];
 static bool s_skip_intermediate;
-_Static_assert(OPAL_PET_HD_MAX_POSES <= 64U, "pose cache uses 64-bit masks");
+_Static_assert(OPAL_PET_HD_MAX_POSES < HALF_KEY, "pose index must fit below the half-angle flag");
 _Static_assert(STOCK_ART_OFFSET + STOCK_ART_BYTES <= STOCK_OTA_BYTES, "archive must fit inactive slot");
 _Static_assert(OPAL_PET_HD_FRAME_BYTES % 16U == 0, "resident decode destinations need 16-byte alignment");
 
@@ -86,14 +88,19 @@ static bool directional_pose(unsigned pose)
 
 static bool key_failed(unsigned key)
 {
-    return (s_invalid_poses[!!(key & HALF_KEY)] & (UINT64_C(1) << key_pose(key))) != 0;
+    const unsigned pose = key_pose(key);
+    return pose >= OPAL_PET_HD_MAX_POSES ||
+           (s_invalid_poses[!!(key & HALF_KEY)][pose / 64U] & (UINT64_C(1) << (pose % 64U))) != 0;
 }
 
 static bool adjacent_gesture_poses(unsigned a, unsigned b)
 {
     const unsigned lo = a < b ? a : b, hi = a < b ? b : a;
     if (hi - lo != 1U) return false;
-    return (lo >= OPAL_PET_HD_YAWN_LIFT && hi <= OPAL_PET_HD_YAWN_LOWER) ||
+    return (hi < OPAL_PET_HD_MAX_POSES && lo >= OPAL_PET_HD_INTERACTION_FIRST &&
+            (lo - OPAL_PET_HD_INTERACTION_FIRST) / OPAL_PET_HD_INTERACTION_CELS ==
+            (hi - OPAL_PET_HD_INTERACTION_FIRST) / OPAL_PET_HD_INTERACTION_CELS) ||
+           (lo >= OPAL_PET_HD_YAWN_LIFT && hi <= OPAL_PET_HD_YAWN_LOWER) ||
            (lo >= OPAL_PET_HD_THUMB_LIFT && hi <= OPAL_PET_HD_THUMB_LOWER) ||
            (lo >= OPAL_PET_HD_REACH_LIFT && hi <= OPAL_PET_HD_REACH_LOWER);
 }
@@ -189,17 +196,17 @@ static const esp_partition_t *find_extended_atlas(const esp_partition_t *running
     return map_extended_atlas(part, PREVIOUS_ART_OFFSET, PREVIOUS_ART_BYTES) ? part : NULL;
 }
 
-#if !CONFIG_SPIRAM_RODATA
-static const uint32_t main_asset_crc = UINT32_C(0xb6148d95);
-static const uint32_t halfway_asset_crc = UINT32_C(0x8d8dbf8b);
-extern const uint8_t halfway_start[] asm("_binary_pet_art_halfway_opj_start");
-extern const uint8_t halfway_end[] asm("_binary_pet_art_halfway_opj_end");
-
 static uint32_t archive_crc(const uint8_t *header)
 {
     return (uint32_t)header[16] | ((uint32_t)header[17] << 8) |
            ((uint32_t)header[18] << 16) | ((uint32_t)header[19] << 24);
 }
+
+#if !CONFIG_SPIRAM_RODATA
+static const uint32_t main_asset_crc = UINT32_C(0xb6148d95);
+static const uint32_t halfway_asset_crc = UINT32_C(0x8d8dbf8b);
+extern const uint8_t halfway_start[] asm("_binary_pet_art_halfway_opj_start");
+extern const uint8_t halfway_end[] asm("_binary_pet_art_halfway_opj_end");
 #endif
 
 static void open_halfway_atlas(void)
@@ -207,7 +214,9 @@ static void open_halfway_atlas(void)
     /* The embedded compressed companion occupies flash in the TEXT-only build. */
 #if !CONFIG_SPIRAM_RODATA
     const size_t size = (uintptr_t)halfway_end - (uintptr_t)halfway_start;
-    if (s_atlas.size == MAIN_ASSET_BYTES && archive_crc(s_atlas.data) == main_asset_crc &&
+    const uint32_t main_crc = archive_crc(s_atlas.data);
+    const bool base = s_atlas.size == MAIN_ASSET_BYTES && main_crc == main_asset_crc;
+    if ((base || s_interactions_ready) &&
         size == HALFWAY_ASSET_BYTES && archive_crc(halfway_start) == halfway_asset_crc &&
         opal_pet_hd_open(&s_halfway_atlas, halfway_start, size)) {
         ESP_LOGI(TAG, "verified four matching half-angle views and cross-direction gaze");
@@ -236,6 +245,8 @@ bool opal_pet_hd_cache_init(void)
         esp_partition_munmap(s_map);
         ESP_LOGW(TAG, "HD decode task unavailable");
     } else {
+        s_interactions_ready = s_atlas.size == OPAL_ACTION_ATLAS_BYTES &&
+                               archive_crc(s_atlas.data) == OPAL_ACTION_ATLAS_CRC;
         open_halfway_atlas();
         ESP_LOGI(TAG, "HD art verified on %s, %u poses of %u pixels square, %u expression patches; cache core 0",
                  part->label, opal_pet_hd_pose_count(&s_atlas), OPAL_PET_HD_SIZE,
@@ -359,17 +370,18 @@ static void receive_pose(bool visible)
     s_pending = NO_SLOT;
     const unsigned source = !!(result.key & HALF_KEY);
     const unsigned pose = key_pose(result.key);
-    const uint64_t pose_bit = UINT64_C(1) << pose;
+    const unsigned word = pose / 64U;
+    const uint64_t pose_bit = UINT64_C(1) << (pose % 64U);
     if (!result.valid) {
-        s_invalid_poses[source] |= pose_bit;
+        s_invalid_poses[source][word] |= pose_bit;
         ESP_LOGW(TAG, "pose %u/%u decode failed after %u us", source, pose, result.microseconds);
         return;
     }
     if (!visible) return;
     s_slots[slot].key = result.key;
     s_slots[slot].row_delta = result.row_delta;
-    if (!(s_reported_poses[source] & pose_bit)) {
-        s_reported_poses[source] |= pose_bit;
+    if (!(s_reported_poses[source][word] & pose_bit)) {
+        s_reported_poses[source][word] |= pose_bit;
         ESP_LOGI(TAG, "pose %u/%u decoded in %u us on core 0", source, pose, result.microseconds);
     }
 }
@@ -479,6 +491,11 @@ unsigned opal_pet_hd_cache_pose_count(void)
 unsigned opal_pet_hd_cache_patch_count(void)
 {
     return s_ready ? opal_pet_hd_patch_count(&s_atlas) : 0;
+}
+
+bool opal_pet_hd_cache_interactions_ready(void)
+{
+    return s_ready && s_interactions_ready;
 }
 
 bool opal_pet_hd_cache_drained(void)

@@ -12,6 +12,8 @@
 #include "opal_hw_probe.h"
 #include "opal_tf.h"
 #include "opal_pet.h"
+#include "opal_pet_interactions.h"
+#include "opal_pet_action_frames.h"
 #include "opal_pet_motion.h"
 #include "opal_pet_follow.h"
 #include "opal_pet_face.h"
@@ -63,6 +65,8 @@ static bool s_tf_power_claimed;
 static uint32_t s_draw_errors;
 static int64_t s_last_activity;
 static opal_pet_t s_pet;
+static opal_pet_region_t s_interaction_region;
+static int64_t s_interaction_eye_us;
 static opal_pet_follow_t s_follow;
 static int64_t s_follow_next, s_follow_last, s_diag_follow_start;
 static bool s_follow_contact, s_follow_active;
@@ -106,9 +110,31 @@ static int64_t s_power_refresh;
 static opal_pet_expression_t s_expression;
 static const uint16_t arm_hold_ms[] = {42, 49, 58, 0, 58, 52, 48};
 static const uint16_t yawn_lower_ms[] = {78, 69, 57};
+typedef struct {
+    uint8_t first, count, peak;
+    uint16_t hold_ms[OPAL_PET_HD_INTERACTION_CELS];
+} action_clip_t;
+static const action_clip_t action_clips[OPAL_INTERACTION_COUNT] = OPAL_ACTION_FRAME_ENTRIES;
+static const char *const action_names[OPAL_INTERACTION_COUNT] = {
+    [OPAL_INTERACTION_CROWN_SMILE] = "crown-smile",
+    [OPAL_INTERACTION_EYE_AVOID] = "eye-avoid",
+    [OPAL_INTERACTION_LEFT_SHY] = "left-shy",
+    [OPAL_INTERACTION_RIGHT_PUFF] = "right-puff",
+    [OPAL_INTERACTION_NOD] = "nod",
+    [OPAL_INTERACTION_TILT] = "tilt",
+    [OPAL_INTERACTION_RIBBON_LOOK] = "ribbon-look",
+    [OPAL_INTERACTION_WAVE] = "wave",
+    [OPAL_INTERACTION_HEART] = "finger-heart",
+    [OPAL_INTERACTION_FIST] = "fist",
+    [OPAL_INTERACTION_POINT] = "point",
+    [OPAL_INTERACTION_CLAP] = "clap",
+    [OPAL_INTERACTION_UP] = "look-up",
+    [OPAL_INTERACTION_DOWN] = "look-down",
+};
 enum {
     ARM_FRAMES = sizeof(arm_hold_ms) / sizeof(arm_hold_ms[0]), ARM_PEAK = 3,
     YAWN_PREVIEW_MS = 560, YAWN_COVER_MIN_MS = 350,
+    ARM_INTERRUPTED_HOLD_MS = 60, ARM_NEUTRAL_RETRY_US = 550000,
 };
 _Static_assert(sizeof(yawn_lower_ms) / sizeof(yawn_lower_ms[0]) == ARM_FRAMES - ARM_PEAK - 1,
                "yawn recovery timing must cover every lowering frame");
@@ -117,10 +143,11 @@ _Static_assert(OPAL_PET_HD_YAWN_LOWER - OPAL_PET_HD_YAWN_LIFT + 1 == ARM_FRAMES 
                OPAL_PET_HD_REACH_LOWER - OPAL_PET_HD_REACH_LIFT + 1 == ARM_FRAMES,
                "arm clips need consecutive lift, approach, hold and lowering poses");
 static struct {
+    const action_clip_t *clip;
     int64_t deadline, hold_until;
     uint16_t peak_ms;
-    uint8_t first_pose, frame;
-    bool entering, returning, reverse, interrupted;
+    uint8_t first_pose, frame, frame_count, peak_frame;
+    bool entering, returning, reverse, interrupted, recovering;
 } s_arm;
 static int64_t s_arm_resume_us;
 static struct {
@@ -308,6 +335,19 @@ static void model_refresh(void)
     opal_board_status_t board;
     opal_tools_get_status(&tools);
     opal_board_get_status(&board);
+    if (s_ui.page == OPAL_UI_PET_GUIDE) {
+        uint32_t mask = 0;
+        const unsigned poses = opal_pet_hd_cache_pose_count();
+        if (poses > OPAL_PET_HD_YAWN_LOWER) mask |= 1U << OPAL_INTERACTION_YAWN;
+        if (poses > OPAL_PET_HD_THUMB_LOWER) mask |= 1U << OPAL_INTERACTION_THUMB;
+        if (poses > OPAL_PET_HD_REACH_LOWER) mask |= 1U << OPAL_INTERACTION_REACH;
+        if (opal_pet_hd_cache_interactions_ready()) {
+            for (unsigned i = OPAL_INTERACTION_CROWN_SMILE; i <= OPAL_INTERACTION_DOWN; ++i)
+                if (action_clips[i].count && action_clips[i].first + action_clips[i].count <= poses)
+                    mask |= 1U << i;
+        }
+        s_ui.pet_preview_mask = mask;
+    }
     if (mini_page_active(s_ui.page))
         s_ui.mini = opal_mini_snapshot(&s_mini_apps, (uint64_t)esp_timer_get_time());
     if (s_ui.page == OPAL_UI_SMART_HOME)
@@ -413,6 +453,9 @@ static bool visible_model_changed(const opal_ui_model_t *before)
     case OPAL_UI_STOPWATCH:
         return before->mini.stopwatch_ds != s_ui.mini.stopwatch_ds ||
                before->mini.stopwatch_running != s_ui.mini.stopwatch_running;
+    case OPAL_UI_PET_GUIDE:
+        return before->pet_preview_mask != s_ui.pet_preview_mask ||
+               before->pet_guide_tab != s_ui.pet_guide_tab || strncmp(before->clock, s_ui.clock, 5);
     case OPAL_UI_COUNTER:
         return before->mini.counter != s_ui.mini.counter;
     case OPAL_UI_FOCUS:
@@ -552,6 +595,11 @@ static esp_err_t draw(bool transition)
 
 static const char *arm_name(unsigned first_pose)
 {
+    if (first_pose >= OPAL_PET_HD_INTERACTION_FIRST) {
+        const unsigned action = OPAL_INTERACTION_CROWN_SMILE +
+                                (first_pose - OPAL_PET_HD_INTERACTION_FIRST) / OPAL_PET_HD_INTERACTION_CELS;
+        return action <= OPAL_INTERACTION_DOWN ? action_names[action] : "interaction";
+    }
     switch (first_pose) {
     case OPAL_PET_HD_YAWN_LIFT: return "yawn";
     case OPAL_PET_HD_THUMB_LIFT: return "thumb";
@@ -561,9 +609,22 @@ static const char *arm_name(unsigned first_pose)
 
 static bool arm_begin(unsigned first_pose, uint16_t peak_ms, int64_t now)
 {
+    const action_clip_t *clip = NULL;
+    if (first_pose >= OPAL_PET_HD_INTERACTION_FIRST) {
+        const unsigned action = OPAL_INTERACTION_CROWN_SMILE +
+                                (first_pose - OPAL_PET_HD_INTERACTION_FIRST) / OPAL_PET_HD_INTERACTION_CELS;
+        if (action > OPAL_INTERACTION_DOWN || !opal_pet_hd_cache_interactions_ready()) return false;
+        clip = &action_clips[action];
+        if (clip->first != first_pose || clip->count != OPAL_PET_HD_INTERACTION_CELS ||
+            clip->peak >= clip->count - 1U) return false;
+    }
+    const unsigned count = clip ? clip->count : ARM_FRAMES;
     if (s_arm.first_pose || s_ui.page != OPAL_UI_IDLE || s_screen_off ||
-        s_shutdown_deadline || opal_pet_hd_cache_pose_count() < first_pose + ARM_FRAMES) return false;
+        s_shutdown_deadline || opal_pet_hd_cache_pose_count() < first_pose + count) return false;
+    s_arm.clip = clip;
     s_arm.first_pose = first_pose;
+    s_arm.frame_count = count;
+    s_arm.peak_frame = clip ? clip->peak : ARM_PEAK;
     s_arm.peak_ms = peak_ms;
     s_arm.deadline = now + 3300000;
     s_arm.entering = true;
@@ -574,6 +635,14 @@ static bool arm_begin(unsigned first_pose, uint16_t peak_ms, int64_t now)
     s_live_clock.sweep_until = 0;
     ESP_LOGI(TAG, "arm clip: %s queued", arm_name(first_pose));
     return true;
+}
+
+static bool motion_begin(opal_pet_interaction_t action, int64_t now)
+{
+    if (action < OPAL_INTERACTION_CROWN_SMILE || action > OPAL_INTERACTION_DOWN) return false;
+    const action_clip_t *clip = &action_clips[action];
+    if (!clip->count || clip->peak >= OPAL_PET_HD_INTERACTION_CELS) return false;
+    return arm_begin(clip->first, clip->hold_ms[clip->peak], now);
 }
 
 static bool arm_cancel(const char *reason)
@@ -589,10 +658,17 @@ static bool arm_release_for_touch(int64_t now)
     if (!s_arm.first_pose || s_arm.returning || s_arm.reverse) return false;
     const unsigned shown = s_lcd_pet.pet_hd.pose;
     if (!s_lcd_pet_valid || !s_lcd_pet.pet_hd.pixels ||
-        shown < s_arm.first_pose || shown >= s_arm.first_pose + ARM_FRAMES)
+        shown < s_arm.first_pose || shown >= s_arm.first_pose + s_arm.frame_count)
         return arm_cancel("touch before lift");
     const unsigned frame = shown - s_arm.first_pose;
-    if (frame > ARM_PEAK) return false;
+    if (frame > s_arm.peak_frame) {
+        if (s_arm.interrupted || s_arm.first_pose == OPAL_PET_HD_YAWN_LIFT) return false;
+        s_arm.interrupted = true;
+        const int64_t limit = now + ARM_INTERRUPTED_HOLD_MS * 1000;
+        if (s_arm.hold_until > limit) s_arm.hold_until = limit;
+        ESP_LOGI(TAG, "arm clip: %s finishing for touch", arm_name(s_arm.first_pose));
+        return true;
+    }
     s_arm.interrupted = true;
     if (frame == ARM_PEAK && s_arm.frame == ARM_PEAK && s_arm.hold_until &&
         s_arm.first_pose == OPAL_PET_HD_YAWN_LIFT && s_arm.peak_ms >= YAWN_COVER_MIN_MS) {
@@ -603,8 +679,8 @@ static bool arm_release_for_touch(int64_t now)
             return true;
         }
     }
-    if (frame == ARM_PEAK) {
-        s_arm.frame = ARM_PEAK + 1;
+    if (frame == s_arm.peak_frame) {
+        s_arm.frame = s_arm.peak_frame + 1;
     } else if (frame) {
         s_arm.reverse = true;
         s_arm.frame = frame - 1;
@@ -625,8 +701,14 @@ static unsigned arm_requested_pose(int64_t now)
         return 0;
     }
     if (now >= s_arm.deadline) {
-        arm_cancel("timeout");
-        return 0;
+        if (s_arm.recovering) {
+            arm_cancel("neutral transfer timeout");
+            return 0;
+        }
+        s_arm.recovering = s_arm.returning = s_arm.interrupted = true;
+        s_arm.entering = false;
+        s_arm.deadline = now + ARM_NEUTRAL_RETRY_US;
+        ESP_LOGW(TAG, "arm clip: %s timed out; requesting neutral", arm_name(s_arm.first_pose));
     }
     if (s_arm.entering) {
         if (!s_lcd_pet_valid || !s_lcd_pet.pet_hd.pixels || s_lcd_pet.pet_hd.halfway ||
@@ -639,7 +721,7 @@ static unsigned arm_requested_pose(int64_t now)
         if (s_arm.reverse) {
             if (s_arm.frame) --s_arm.frame;
             else s_arm.returning = true;
-        } else if (++s_arm.frame == ARM_FRAMES) {
+        } else if (++s_arm.frame == s_arm.frame_count) {
             s_arm.returning = true;
         }
     }
@@ -651,7 +733,7 @@ static unsigned arm_prefetch_pose(void)
     if (!s_arm.first_pose || s_arm.returning) return 0;
     if (s_arm.entering) return s_arm.first_pose;
     if (s_arm.reverse) return s_arm.frame ? s_arm.first_pose + s_arm.frame - 1 : 0;
-    return s_arm.frame + 1 < ARM_FRAMES ? s_arm.first_pose + s_arm.frame + 1 : 0;
+    return s_arm.frame + 1 < s_arm.frame_count ? s_arm.first_pose + s_arm.frame + 1 : 0;
 }
 
 static void pet_presented(int64_t done)
@@ -661,16 +743,21 @@ static void pet_presented(int64_t done)
     if (s_arm.first_pose && s_arm.returning && view->pose == OPAL_PET_HD_NEUTRAL && !view->halfway) {
         const char *name = arm_name(s_arm.first_pose);
         if (s_arm.interrupted) ESP_LOGI(TAG, "arm clip: %s interrupted; neutral transferred", name);
-        else ESP_LOGI(TAG, "arm clip: %s complete frames=%u neutral=1", name, ARM_FRAMES);
+        else ESP_LOGI(TAG, "arm clip: %s complete frames=%u neutral=1", name, s_arm.frame_count);
         memset(&s_arm, 0, sizeof(s_arm));
         s_arm_resume_us = done;
     } else if (s_arm.first_pose && !s_arm.hold_until && s_lcd_pet_valid && !s_lcd_pet.pet_hd.halfway) {
         const unsigned stage = s_arm.first_pose + s_arm.frame;
         if (s_lcd_pet.pet_hd.pose == stage && s_lcd_pet.pet_pose == stage) {
-            uint16_t hold = s_arm.reverse ? 42 : arm_hold_ms[s_arm.frame];
+            uint16_t hold = s_arm.reverse ? 42 :
+                            s_arm.clip ? s_arm.clip->hold_ms[s_arm.frame] : arm_hold_ms[s_arm.frame];
             if (!s_arm.reverse && s_arm.first_pose == OPAL_PET_HD_YAWN_LIFT && s_arm.frame > ARM_PEAK)
                 hold = yawn_lower_ms[s_arm.frame - ARM_PEAK - 1U];
-            s_arm.hold_until = done + (int64_t)(hold ? hold : s_arm.peak_ms) * 1000;
+            if (!hold) hold = s_arm.peak_ms;
+            if (s_arm.interrupted && s_arm.first_pose != OPAL_PET_HD_YAWN_LIFT &&
+                s_arm.frame > s_arm.peak_frame && hold > ARM_INTERRUPTED_HOLD_MS)
+                hold = ARM_INTERRUPTED_HOLD_MS;
+            s_arm.hold_until = done + (int64_t)hold * 1000;
             ESP_LOGI(TAG, "arm clip: %s frame=%u stage=%u", arm_name(s_arm.first_pose),
                      s_arm.frame + 1U, stage);
         }
@@ -835,7 +922,10 @@ static void pet_render_report(void)
     memset(&s_pet_perf, 0, sizeof(s_pet_perf));
 }
 
-static void pet_play(opal_pet_action_t action, int64_t now, bool count_visit)
+static bool pet_interaction_begin(opal_pet_interaction_t action, int64_t now);
+
+static void pet_play(opal_pet_action_t action, int64_t now, bool count_visit,
+                     opal_pet_interaction_t interaction)
 {
     pet_render_report();
     bool arm_started = false;
@@ -846,6 +936,8 @@ static void pet_play(opal_pet_action_t action, int64_t now, bool count_visit)
         s_live_clock.last_contact = now;
         if (action == OPAL_PET_DOUBLE_TAP) arm_started = arm_begin(OPAL_PET_HD_THUMB_LIFT, 276, now);
         else if (action == OPAL_PET_CIRCLE) arm_started = arm_begin(OPAL_PET_HD_REACH_LIFT, 210, now);
+        else if (count_visit && interaction != OPAL_INTERACTION_NONE)
+            arm_started = pet_interaction_begin(interaction, now);
     }
     if (arm_started) {
         s_pet.action = OPAL_PET_NONE;
@@ -1473,7 +1565,7 @@ static bool diag_poll(int64_t now, bool interrupt_demo, bool touch_only)
         s_diag_overflow = false;
     }
     if (s_pet_demo_next && now >= s_pet_demo_at && s_pet.visible) {
-        pet_play((opal_pet_action_t)s_pet_demo_next, now, false);
+        pet_play((opal_pet_action_t)s_pet_demo_next, now, false, OPAL_INTERACTION_NONE);
         s_pet_demo_at = now + 1950000;
         if (s_pet_demo_repeat) {
             if (!--s_pet_demo_repeat) s_pet_demo_next = 0;
@@ -1650,6 +1742,45 @@ static bool preview_expanded_art(opal_pet_visual_t *pet, unsigned *eye, uint8_t 
 static int live_limit(int value, int minimum, int maximum)
 {
     return value < minimum ? minimum : value > maximum ? maximum : value;
+}
+
+static opal_pet_region_t pet_interaction_region(uint16_t x, uint16_t y)
+{
+    if (!s_lcd_pet_valid || !s_lcd_pet.pet_hd.pixels) return OPAL_REGION_NONE;
+    const unsigned pose = s_lcd_pet.pet_hd.pose;
+    if (pose != OPAL_PET_HD_NEUTRAL &&
+        (pose < OPAL_PET_HD_LOOK_LEFT || pose > OPAL_PET_HD_LOOK_DOWN))
+        return OPAL_REGION_NONE;
+
+    const int width = (int)OPAL_PET_HD_SIZE + live_limit(s_lcd_pet.pet_scale, -20, 12);
+    const int left = 230 - width / 2 + live_limit(s_lcd_pet.pet_dx, -24, 24);
+    const int top = 214 - width / 2 + live_limit(s_lcd_pet.pet_dy, -24, 24);
+    const int dx = x - left, dy = y - top;
+    if ((unsigned)dx >= (unsigned)width || (unsigned)dy >= (unsigned)width)
+        return OPAL_REGION_NONE;
+    const bool eye = opal_ui_pet_eye_hit(&s_lcd_pet, x, y);
+    const unsigned step = (OPAL_PET_HD_SIZE << 16) / (unsigned)width;
+    const opal_pet_region_t region = opal_pet_region_at((dx * step) >> 16, (dy * step) >> 16, eye);
+    if (region == OPAL_REGION_EYE && (!eye || pet_presented_closure(&s_lcd_pet) >= LID_NEAR_SHUT))
+        return OPAL_REGION_NONE;
+    return region;
+}
+
+static bool pet_interaction_begin(opal_pet_interaction_t action, int64_t now)
+{
+    /* A slower swipe may already have reached its live MoGe view. Let that
+     * view recover continuously; a quick swipe can use the full baked clip. */
+    if ((action == OPAL_INTERACTION_UP || action == OPAL_INTERACTION_DOWN) &&
+        (!s_lcd_pet_valid || s_lcd_pet.pet_hd.pose != OPAL_PET_HD_NEUTRAL || s_lcd_pet.pet_hd.halfway))
+        return false;
+    if (action != OPAL_INTERACTION_EYE_AVOID) return motion_begin(action, now);
+    enum { EYE_CLIP_QUIET_US = 600000 };
+    if (!s_lcd_pet_valid || pet_presented_closure(&s_lcd_pet) >= LID_NEAR_SHUT ||
+        (s_live_perf.blink_start_us && now - s_live_perf.blink_start_us < EYE_CLIP_QUIET_US) ||
+        (s_interaction_eye_us && now - s_interaction_eye_us < EYE_CLIP_QUIET_US) ||
+        !motion_begin(action, now)) return false;
+    s_interaction_eye_us = now;
+    return true;
 }
 
 static void tactile_tick(int64_t now, int elapsed, const opal_board_input_t *board)
@@ -2472,6 +2603,15 @@ static esp_err_t action(opal_ui_action_t command)
         if (!arm_begin(poses[item], holds[item], esp_timer_get_time())) s_ui.page = OPAL_UI_PET_GUIDE;
         break;
     }
+    case OPAL_UI_PREVIEW_INTERACTION: {
+        const unsigned chosen = s_ui.pet_preview_action;
+        if (chosen < OPAL_INTERACTION_COUNT && (s_ui.pet_preview_mask & (1U << chosen))) {
+            s_ui.page = OPAL_UI_IDLE;
+            if (!motion_begin((opal_pet_interaction_t)chosen, esp_timer_get_time()))
+                s_ui.page = OPAL_UI_PET_GUIDE;
+        }
+        break;
+    }
     case OPAL_UI_REPLAY:
         /* Leaving external clocks/buses running during a blocking clip is unsafe
          * for hot-plug handling. Inputs are released before entering the player. */
@@ -2623,14 +2763,27 @@ void opal_app_run(void)
         follow_input(now, pet_visible, &input);
         if (pet_visible && previous_page == OPAL_UI_IDLE) {
             const bool pressed_in_actor = input.touch_pressed && opal_ui_pet_touch(input.touch_x, input.touch_y);
+            /* A released tap may complete on the same tick a new contact begins. */
+            const opal_pet_trace_t previous = s_pet.trace;
+            const opal_pet_region_t previous_region = s_interaction_region;
             const opal_pet_action_t gesture = opal_pet_sample(&s_pet, now, input.touch_down,
                 pressed_in_actor, input.touch_x, input.touch_y);
+            if (pressed_in_actor && s_pet.trace.strokes == 1 && s_pet.trace.started_us == now)
+                s_interaction_region = demo ? OPAL_REGION_NONE :
+                    pet_interaction_region(input.touch_x, input.touch_y);
             if (gesture != OPAL_PET_NONE) {
                 if (demo) s_touch_demo.action = gesture;
-                pet_play(gesture, now, !demo);
+                opal_pet_interaction_t interaction = OPAL_INTERACTION_NONE;
+                if (!demo && previous.strokes == 1 && (gesture == OPAL_PET_HOLD ||
+                    (!input.touch_down && (gesture == OPAL_PET_TAP || gesture == OPAL_PET_STROKE ||
+                                          gesture == OPAL_PET_FLICK)))) {
+                    interaction = opal_pet_interaction_select(gesture, previous_region,
+                        previous.last_x - previous.first_x, previous.last_y - previous.first_y, previous.path);
+                }
+                pet_play(gesture, now, !demo, interaction);
                 dirty = true;
             }
-        }
+        } else s_interaction_region = OPAL_REGION_NONE;
         if (s_tf_pads_reserved && opal_tf_poll(now) && s_ui.page == OPAL_UI_TF) dirty = true;
         if (now >= next_model || (dirty && !s_screen_off)) {
             opal_ui_model_t before = s_ui;

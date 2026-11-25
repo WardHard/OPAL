@@ -33,6 +33,7 @@ idf_component_register(
         Tools/opal_smart_home.c
         UI/opal_ui.c
         Pet/opal_pet.c
+        Pet/opal_pet_interactions.c
         Pet/opal_pet_hd.c
         Pet/opal_pet_hd_cache.c
         Pet/opal_pet_motion.c

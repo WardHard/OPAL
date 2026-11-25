@@ -111,7 +111,8 @@ typedef enum {
     OPAL_UI_PWM_RELEASE,
     OPAL_UI_PREVIEW_THUMB,
     OPAL_UI_PREVIEW_REACH,
-    OPAL_UI_PREVIEW_YAWN
+    OPAL_UI_PREVIEW_YAWN,
+    OPAL_UI_PREVIEW_INTERACTION
 } opal_ui_action_t;
 
 enum { OPAL_UI_UART_RX_BYTES = 12, OPAL_UI_UART_TX_BYTES = 16, OPAL_UI_POWER_RAILS = 2 };
@@ -160,6 +161,8 @@ typedef struct {
     uint8_t pet_patch, pet_mouth;
     opal_ui_pet_motion_t pet_motion;
     uint16_t pet_interactions;
+    uint32_t pet_preview_mask;
+    uint8_t pet_guide_tab, pet_preview_action;
     opal_pet_hd_view_t pet_hd;
     uint8_t found_page, edit_field, edit_value, edit_digits;
     bool pick_scl, output_high;

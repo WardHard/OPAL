@@ -35,4 +35,5 @@ bool opal_pet_hd_cache_presented(const opal_pet_hd_view_t *view);
 bool opal_pet_hd_cache_drained(void);
 unsigned opal_pet_hd_cache_pose_count(void);
 unsigned opal_pet_hd_cache_patch_count(void);
+bool opal_pet_hd_cache_interactions_ready(void);
 opal_pet_hd_view_t opal_pet_hd_cache_view(void);
